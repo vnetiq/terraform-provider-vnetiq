@@ -435,5 +435,172 @@ func TestClient_TrailingSlashBaseURL_BuildsCleanRequestPath(t *testing.T) {
 	}
 }
 
+// ---- Retry-After (Commit B / Codex P3) ----
+
+// TestClient_RetryAfterDelay_TableDriven — pure-function semantics for the
+// Retry-After header parser. Covers the cases the /v1 limiter (PR6 of the
+// API repo) can send plus defensive cases (missing, garbage, past dates,
+// over-cap). The integration test below proves wiring only; exact honoring
+// lives here because the integer-second granularity of Retry-After makes
+// sub-second integration assertions impossible.
+func TestClient_RetryAfterDelay_TableDriven(t *testing.T) {
+	maxDelay := 30 * time.Second
+	now := time.Now()
+	cases := []struct {
+		name       string
+		header     string // "" means no header set
+		setHeader  bool
+		want       time.Duration
+		wantApprox bool // allow ±2s for HTTP-date cases
+	}{
+		{name: "nil_response", setHeader: false, want: 0},
+		{name: "missing_header", setHeader: true, header: "", want: 0},
+		{name: "zero_seconds", setHeader: true, header: "0", want: 0},
+		{name: "one_second", setHeader: true, header: "1", want: 1 * time.Second},
+		{name: "thirty_seconds", setHeader: true, header: "30", want: 30 * time.Second},
+		{name: "over_cap", setHeader: true, header: "999", want: maxDelay},
+		{name: "garbage", setHeader: true, header: "not-a-number", want: 0},
+		{name: "negative", setHeader: true, header: "-5", want: 0},
+		{name: "http_date_future", setHeader: true, header: now.Add(5 * time.Second).UTC().Format(http.TimeFormat), want: 5 * time.Second, wantApprox: true},
+		{name: "http_date_past", setHeader: true, header: now.Add(-1 * time.Minute).UTC().Format(http.TimeFormat), want: 0},
+		{name: "http_date_far_future_capped", setHeader: true, header: now.Add(1 * time.Hour).UTC().Format(http.TimeFormat), want: maxDelay},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var resp *http.Response
+			if tc.name != "nil_response" {
+				resp = &http.Response{Header: http.Header{}}
+				if tc.setHeader && tc.header != "" {
+					resp.Header.Set("Retry-After", tc.header)
+				}
+			}
+			got := retryAfterDelay(resp, maxDelay)
+			if tc.wantApprox {
+				// HTTP-date has 1s granularity + time.Until drift; allow ±2s.
+				delta := got - tc.want
+				if delta < -2*time.Second || delta > 2*time.Second {
+					t.Fatalf("got %v, want approx %v", got, tc.want)
+				}
+				return
+			}
+			if got != tc.want {
+				t.Fatalf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestClient_Do_RetriesOn429_HonorsRetryAfter — round-trip wiring test
+// against an httptest fixture. With maxRetryAfter lowered via the test
+// hook, this proves do() reads Retry-After on 429 and feeds it to the
+// sleep path. Exact sub-cap timing is asserted in the pure-function table
+// test above; here we only check the cap-clamp and the missing-header
+// fall-through behave as wired.
+func TestClient_Do_RetriesOn429_HonorsRetryAfter(t *testing.T) {
+	// Each subtest: 429 once with the given Retry-After, then 200.
+	cases := []struct {
+		name        string
+		retryAfter  string // "" means do not set
+		capDelay    time.Duration
+		baseDelay   time.Duration
+		minObserved time.Duration // lower bound for the gap between the two requests
+		maxObserved time.Duration // upper bound
+	}{
+		{
+			name:        "honors_value_capped",
+			retryAfter:  "999",
+			capDelay:    50 * time.Millisecond,
+			baseDelay:   time.Microsecond, // exponential would be ~µs
+			minObserved: 40 * time.Millisecond,
+			maxObserved: 500 * time.Millisecond,
+		},
+		{
+			name:        "missing_header_falls_back_to_exponential",
+			retryAfter:  "",
+			capDelay:    50 * time.Millisecond,
+			baseDelay:   time.Microsecond,
+			minObserved: 0,
+			maxObserved: 30 * time.Millisecond, // well below the 50ms cap
+		},
+		{
+			name:        "garbage_header_falls_back_to_exponential",
+			retryAfter:  "not-a-number",
+			capDelay:    50 * time.Millisecond,
+			baseDelay:   time.Microsecond,
+			minObserved: 0,
+			maxObserved: 30 * time.Millisecond,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var attempts int32
+			var firstAt, secondAt time.Time
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := atomic.AddInt32(&attempts, 1)
+				if n == 1 {
+					firstAt = time.Now()
+					if tc.retryAfter != "" {
+						w.Header().Set("Retry-After", tc.retryAfter)
+					}
+					w.WriteHeader(http.StatusTooManyRequests)
+					return
+				}
+				secondAt = time.Now()
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+
+			c := newTestClient(t, srv)
+			c.baseDelay = tc.baseDelay
+			c.maxRetryAfter = tc.capDelay
+			req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/v1/ping", nil)
+			if _, _, err := c.do(req); err != nil {
+				t.Fatalf("do: %v", err)
+			}
+			if got := atomic.LoadInt32(&attempts); got != 2 {
+				t.Fatalf("attempts: got %d, want 2", got)
+			}
+			gap := secondAt.Sub(firstAt)
+			if gap < tc.minObserved || gap > tc.maxObserved {
+				t.Fatalf("observed retry gap %v, want in [%v, %v]", gap, tc.minObserved, tc.maxObserved)
+			}
+		})
+	}
+}
+
+// TestClient_Do_RetryAfter_Only429 — Retry-After is ignored for 5xx.
+// 503 with Retry-After: 999 must NOT clamp to the cap; the exponential
+// schedule still applies. Asserts the policy boundary: only 429 reads
+// the header.
+func TestClient_Do_RetryAfter_Only429(t *testing.T) {
+	var attempts int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&attempts, 1)
+		if n < 2 {
+			w.Header().Set("Retry-After", "999") // should be ignored on 5xx
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv)
+	c.baseDelay = time.Microsecond
+	c.maxRetryAfter = 50 * time.Millisecond
+	req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, srv.URL+"/v1/ping", nil)
+	start := time.Now()
+	if _, _, err := c.do(req); err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	elapsed := time.Since(start)
+	// If we honored Retry-After on 5xx, we'd hit the 50ms cap. With
+	// exponential at 1µs baseDelay, the whole sequence should finish
+	// well under that.
+	if elapsed > 30*time.Millisecond {
+		t.Fatalf("5xx took %v; Retry-After should only apply to 429", elapsed)
+	}
+}
+
 // Compile-time guard: APIError implements error.
 var _ error = (*APIError)(nil)

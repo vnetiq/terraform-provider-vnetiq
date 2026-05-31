@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -31,6 +32,13 @@ const (
 	// via the unexported baseDelay field on Client to keep the suite
 	// inside its <2s budget.
 	defaultBaseDelay = 50 * time.Millisecond
+
+	// defaultMaxRetryAfter caps how long do() will honor a 429
+	// Retry-After header. A misbehaving server returning
+	// "Retry-After: 86400" must not stall the provider for a day; we
+	// clamp at 30s. Tests override this via the unexported
+	// maxRetryAfter field so the cap-clamp case stays fast.
+	defaultMaxRetryAfter = 30 * time.Second
 )
 
 // Config is the public surface for constructing a Client. Empty values
@@ -79,6 +87,10 @@ type Client struct {
 	// baseDelay is the initial backoff duration; test-only override.
 	// Set to defaultBaseDelay in New(). Doubles per attempt.
 	baseDelay time.Duration
+
+	// maxRetryAfter caps a server-supplied Retry-After value. Test-only
+	// override; set to defaultMaxRetryAfter in New().
+	maxRetryAfter time.Duration
 }
 
 // New constructs a Client from the given Config. Fails if the token is
@@ -135,13 +147,14 @@ func New(cfg Config) (*Client, error) {
 	}
 
 	return &Client{
-		base:       parsed,
-		token:      cfg.APIToken,
-		httpClient: &http.Client{Timeout: time.Duration(timeoutSec) * time.Second},
-		retryMax:   retryMax,
-		logger:     logger,
-		userAgent:  ua,
-		baseDelay:  defaultBaseDelay,
+		base:          parsed,
+		token:         cfg.APIToken,
+		httpClient:    &http.Client{Timeout: time.Duration(timeoutSec) * time.Second},
+		retryMax:      retryMax,
+		logger:        logger,
+		userAgent:     ua,
+		baseDelay:     defaultBaseDelay,
+		maxRetryAfter: defaultMaxRetryAfter,
 	}, nil
 }
 
@@ -218,6 +231,11 @@ func (c *Client) do(req *http.Request) (int, []byte, error) {
 			continue
 		}
 
+		// Capture Retry-After before closing the body. Header is on the
+		// Response struct, so it's still readable after Close(), but we
+		// grab it up-front to keep the 429 branch below tight.
+		serverDelay := retryAfterDelay(resp, c.maxRetryAfter)
+
 		body, readErr := io.ReadAll(resp.Body)
 		_ = resp.Body.Close()
 		if readErr != nil {
@@ -251,6 +269,17 @@ func (c *Client) do(req *http.Request) (int, []byte, error) {
 			// Return the last response so the caller can surface the
 			// envelope to the user even though we exhausted retries.
 			return resp.StatusCode, body, nil
+		}
+
+		// Retry-After is honored ONLY on 429 — the /v1 limiter (PR6 of
+		// the API repo) sets it there. 5xx and connection errors keep
+		// the exponential schedule unchanged. Missing/invalid/zero
+		// Retry-After falls back to exponential too.
+		if resp.StatusCode == http.StatusTooManyRequests && serverDelay > 0 {
+			if waitErr := c.sleep(ctx, serverDelay); waitErr != nil {
+				return 0, nil, waitErr
+			}
+			continue
 		}
 		if waitErr := c.backoff(ctx, attempt); waitErr != nil {
 			return 0, nil, waitErr
@@ -287,15 +316,62 @@ func (c *Client) shouldRetryErr(ctx context.Context, err error) bool {
 	return true
 }
 
-// backoff sleeps for the attempt-th exponential interval, returning
-// ctx.Err() if the context is cancelled mid-sleep. Without the select,
-// a long sleep would defeat ctx cancellation.
+// backoff sleeps for the attempt-th exponential interval. Returns
+// ctx.Err() if the context is cancelled mid-sleep.
 func (c *Client) backoff(ctx context.Context, attempt int) error {
 	delay := c.baseDelay << attempt // 50ms, 100ms, 200ms, 400ms, 800ms at default
+	return c.sleep(ctx, delay)
+}
+
+// sleep blocks for delay or until ctx is cancelled. Without the select,
+// a long sleep (e.g. a 30s Retry-After) would defeat ctx cancellation.
+func (c *Client) sleep(ctx context.Context, delay time.Duration) error {
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
 	case <-time.After(delay):
 		return nil
 	}
+}
+
+// retryAfterDelay parses the Retry-After header on resp into a duration
+// the client should sleep before its next retry. Returns 0 when the
+// header is absent, malformed, non-positive, or describes a time already
+// in the past. Honored values are clamped to maxDelay so a misbehaving
+// server returning "Retry-After: 86400" cannot stall the provider for a
+// day.
+//
+// Per RFC 9110 §10.2.3 the header is either a delta-seconds integer or
+// an HTTP-date; both forms are accepted.
+func retryAfterDelay(resp *http.Response, maxDelay time.Duration) time.Duration {
+	if resp == nil {
+		return 0
+	}
+	h := strings.TrimSpace(resp.Header.Get("Retry-After"))
+	if h == "" {
+		return 0
+	}
+	// Delta-seconds (most common; what the /v1 limiter sends).
+	if n, err := strconv.Atoi(h); err == nil {
+		if n <= 0 {
+			return 0
+		}
+		d := time.Duration(n) * time.Second
+		if d > maxDelay {
+			return maxDelay
+		}
+		return d
+	}
+	// HTTP-date.
+	if t, err := http.ParseTime(h); err == nil {
+		d := time.Until(t)
+		if d <= 0 {
+			return 0
+		}
+		if d > maxDelay {
+			return maxDelay
+		}
+		return d
+	}
+	return 0
 }

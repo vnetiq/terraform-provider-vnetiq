@@ -105,6 +105,14 @@ func New(cfg Config) (*Client, error) {
 	if parsed.Host == "" {
 		return nil, fmt.Errorf("client: BaseURL host is empty")
 	}
+	// Strip trailing slashes once at construction so endpointf's
+	// c.base.String() + "/v1/..." concat in allocation.go never produces
+	// "//v1/..." at the wire. Single point of normalization keeps the
+	// downstream call-site surface unchanged.
+	parsed.Path = strings.TrimRight(parsed.Path, "/")
+	if parsed.RawPath != "" {
+		parsed.RawPath = strings.TrimRight(parsed.RawPath, "/")
+	}
 
 	retryMax := cfg.RetryMax
 	if retryMax <= 0 {

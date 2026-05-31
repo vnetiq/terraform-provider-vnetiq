@@ -375,5 +375,65 @@ func TestClient_Do_UnauthorizedBareBodyMapsToSentinel(t *testing.T) {
 	}
 }
 
+// TestClient_New_NormalizesTrailingSlash — user-configured BaseURLs with
+// trailing slashes must not produce double-slash request URLs at the wire.
+// endpointf in allocation.go concatenates c.base.String() + "/v1/..." so
+// a trailing slash on the base would have produced "https://host//v1/...".
+// New() now strips trailing slashes from both Path and RawPath once at
+// construction so every downstream call site sees a clean base.
+func TestClient_New_NormalizesTrailingSlash(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"no_trailing", "https://api.vnetiq.com", "https://api.vnetiq.com"},
+		{"one_trailing", "https://api.vnetiq.com/", "https://api.vnetiq.com"},
+		{"many_trailing", "https://api.vnetiq.com///", "https://api.vnetiq.com"},
+		{"path_no_trailing", "https://api.vnetiq.com/prefix", "https://api.vnetiq.com/prefix"},
+		{"path_one_trailing", "https://api.vnetiq.com/prefix/", "https://api.vnetiq.com/prefix"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := New(Config{BaseURL: tc.in, APIToken: "vniq_test_xxx"})
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if got := c.base.String(); got != tc.want {
+				t.Fatalf("base url: got %q want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestClient_TrailingSlashBaseURL_BuildsCleanRequestPath — round-trip proof
+// that a trailing-slash BaseURL still produces single-slash /v1/... at the
+// wire. Exercises the constructor's normalization through a real
+// ReleaseAllocation call.
+func TestClient_TrailingSlashBaseURL_BuildsCleanRequestPath(t *testing.T) {
+	var gotPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	// BaseURL deliberately has trailing slash.
+	c, err := New(Config{BaseURL: srv.URL + "/", APIToken: "vniq_test_xxx"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	c.baseDelay = time.Millisecond
+	if err := c.ReleaseAllocation(context.Background(), testOrgID, testAllID, false); err != nil {
+		t.Fatalf("ReleaseAllocation: %v", err)
+	}
+	if !strings.HasPrefix(gotPath, "/v1/") {
+		t.Fatalf("request path got %q, want /v1/... prefix", gotPath)
+	}
+	if strings.HasPrefix(gotPath, "//") {
+		t.Fatalf("request path got %q, want clean single-slash /v1/...", gotPath)
+	}
+}
+
 // Compile-time guard: APIError implements error.
 var _ error = (*APIError)(nil)

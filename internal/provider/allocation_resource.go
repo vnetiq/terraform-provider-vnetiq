@@ -8,22 +8,23 @@
 //
 // Idempotency strategy:
 //
-//	The /v1 API requires a per-attempt Idempotency-Key header that the
-//	provider generates and (in production) writes to the framework's
-//	private state. Terraform-framework v1.19 has NO inbound private-state
-//	on CreateRequest (see resource/create.go:15-32), so there is no
-//	"load existing key" path on Create — the key is generated fresh per
-//	Create invocation. Client-layer retries on 429/5xx replay the same
-//	header automatically (client.do captures it once before the loop and
-//	reuses the same *http.Request).
+//	The /v1 API requires a per-attempt Idempotency-Key header. The
+//	provider stores it as a hidden Computed string attribute
+//	(`idempotency_key`) with UseStateForUnknown, so the framework carries
+//	the value through plan → apply → refresh on every standard pathway
+//	without needing the private-state mechanism (whose CreateRequest in
+//	v1.19 has no Private field; see resource/create.go).
 //
-//	Across separate Terraform applies (i.e., a failed apply that leaves
-//	the resource un-committed and then re-runs), private state is lost
-//	with the rest of the resource state; the next apply generates a new
-//	key, and the API treats it as a fresh allocate. provider-plan.md §4
-//	framed key persistence as "across plan/apply retries"; the framework's
-//	private-state mechanism doesn't deliver that for Create — only Read
-//	carries Private forward. Out of scope to fix here.
+//	On Create, if prior state already carries a key (e.g. a failed apply
+//	being re-run on a resource whose state was already committed for the
+//	same instance), Create reuses it; otherwise it generates a fresh
+//	UUIDv4. Either way, the key is written into the resulting state so
+//	the next plan/apply/refresh keeps it. Read does NOT touch the field
+//	(the API never returns the raw key — it only stores a hash).
+//
+//	Client-layer retries on 429/5xx replay the same header automatically
+//	(client.do captures it once before the loop and reuses the same
+//	*http.Request).
 
 package provider
 
@@ -31,7 +32,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -49,12 +49,6 @@ import (
 
 	"github.com/sivakumar-stark/terraform-provider-vnetiq/internal/provider/client"
 )
-
-// privateKeyIdempotency is the framework-private-state key under which the
-// generated Idempotency-Key is stored. Stable across PR-D/E/F so future
-// CRUD ops can read it for parity checks (PR-E delete-with-force uses
-// the same key, etc.).
-const privateKeyIdempotency = "idempotency_key"
 
 // allocationResource is the Resource implementation. The configured
 // *client.Client is stashed at Configure() time so each Create/Read uses
@@ -99,6 +93,11 @@ type allocationResourceModel struct {
 	FulfilledAt  types.String `tfsdk:"fulfilled_at"`
 	CreatedAt    types.String `tfsdk:"created_at"`
 	ReleasedAt   types.String `tfsdk:"released_at"`
+
+	// Hidden Computed — internal Idempotency-Key. Never set in HCL;
+	// persisted across plan/apply/refresh via UseStateForUnknown so the
+	// key written by Create survives subsequent operations.
+	IdempotencyKey types.String `tfsdk:"idempotency_key"`
 }
 
 // Schema describes the resource attribute surface. See provider-plan.md §4.
@@ -197,6 +196,22 @@ func (r *allocationResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				Computed:    true,
 				Description: "RFC3339 timestamp the allocation was released; null while active.",
 			},
+			// Hidden Computed: the Idempotency-Key the provider sends on
+			// Create. Generated once and persisted in state so subsequent
+			// plans/applies/refreshes preserve it without needing the
+			// framework's private-state mechanism (whose CreateRequest
+			// has no Private field in v1.19). UseStateForUnknown lets the
+			// framework carry the value through unchanged. Not settable
+			// from HCL (Required=false, Optional=false).
+			"idempotency_key": schema.StringAttribute{
+				Description:         "Internal: the Idempotency-Key the provider sends to the VNet IQ API on Create. Generated once and persisted in state so the key survives plan/apply/refresh. Not settable in HCL.",
+				MarkdownDescription: "Internal: the Idempotency-Key the provider sends to the VNet IQ API on Create. Generated once and persisted in state so the key survives `plan`/`apply`/`refresh`. Not settable in HCL.",
+				Computed:            true,
+				Sensitive:           false, // opaque UUID, not a credential
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseStateForUnknown(),
+				},
+			},
 		},
 	}
 }
@@ -224,13 +239,15 @@ func (r *allocationResource) Configure(_ context.Context, req resource.Configure
 // Create allocates a fresh CIDR via POST .../allocations. Lifecycle:
 //
 //  1. Get the plan.
-//  2. Generate a UUIDv4 Idempotency-Key (CreateRequest has no Private
-//     field in framework v1.19; the load-from-prior-state path is
-//     unavailable, see file-header note).
-//  3. Call client.Allocate with the generated key.
-//  4. On typed-sentinel error → diagnose to an attribute path; return.
-//  5. On success → populate computed fields, set state, persist key to
-//     resp.Private (guarded; nil in unit tests, non-nil in prod).
+//  2. Resolve the Idempotency-Key: if plan.IdempotencyKey is non-null and
+//     known (i.e. a prior state carried it in via UseStateForUnknown),
+//     reuse it; otherwise generate a fresh UUIDv4. Either way, persist
+//     the chosen key into the resulting state so subsequent operations
+//     see it.
+//  3. Call client.Allocate with the resolved key.
+//  4. On typed-sentinel error → diagnose; return.
+//  5. On success → populate computed fields, set state (now including
+//     idempotency_key).
 func (r *allocationResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	if r.client == nil {
 		resp.Diagnostics.AddError(
@@ -246,10 +263,15 @@ func (r *allocationResource) Create(ctx context.Context, req resource.CreateRequ
 		return
 	}
 
-	// Always generate fresh on Create. v1.19's CreateRequest has no
-	// Private field; client-layer retries reuse the same header
-	// transparently via the single *http.Request the do() loop owns.
-	key := uuid.NewString()
+	// Resolve the Idempotency-Key. UseStateForUnknown carries the value
+	// from prior state into the plan when one exists; only generate fresh
+	// when nothing is present.
+	var key string
+	if !plan.IdempotencyKey.IsNull() && !plan.IdempotencyKey.IsUnknown() && plan.IdempotencyKey.ValueString() != "" {
+		key = plan.IdempotencyKey.ValueString()
+	} else {
+		key = uuid.NewString()
+	}
 
 	allocateReq := client.AllocateRequest{
 		PrefixLen: int(plan.PrefixLen.ValueInt64()),
@@ -282,19 +304,11 @@ func (r *allocationResource) Create(ctx context.Context, req resource.CreateRequ
 	}
 
 	plan.populateFromAPI(&result.Allocation)
+	// Persist the resolved key into state so the next plan/apply/refresh
+	// surfaces it again. populateFromAPI deliberately doesn't touch this
+	// field (the API never returns the raw key — only stores a hash).
+	plan.IdempotencyKey = types.StringValue(key)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-
-	// Persist key for future Read/Delete parity. Guarded because
-	// CreateResponse.Private is nil in hand-rolled unit tests but the
-	// framework initializes it in prod (server_createresource.go:81-88).
-	// SetKey on nil yields an error diagnostic ("Uninitialized
-	// ProviderData"), not a no-op — guarding keeps tests clean.
-	if resp.Private != nil {
-		resp.Diagnostics.Append(resp.Private.SetKey(ctx, privateKeyIdempotency, []byte(strconv.Quote(key)))...)
-	}
 }
 
 // Read refreshes computed fields from GET .../allocations/{id}.
@@ -359,6 +373,12 @@ func (r *allocationResource) Delete(_ context.Context, _ resource.DeleteRequest,
 // the server echo risks "provider produced inconsistent result after
 // apply" when the API normalizes (e.g. returning {} for metadata vs the
 // plan's null).
+//
+// idempotency_key is also untouched: the /v1 API never returns the raw
+// key (server only stores a hash), so client.Allocation has no
+// corresponding JSON field and this function provably can't clobber the
+// caller-managed state value. Callers (Create/Read) own persistence of
+// the key.
 func (m *allocationResourceModel) populateFromAPI(a *client.Allocation) {
 	if a == nil {
 		return

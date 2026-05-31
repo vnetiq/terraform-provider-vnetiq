@@ -7,28 +7,19 @@
 // pre-acceptance-sandbox per provider-plan.md §13.2, and (c) httptest
 // captures the wire side cleanly enough for full coverage.
 //
-// What the harness can and can't reach:
+// Idempotency-Key persistence is exercised via the hidden Computed
+// `idempotency_key` attribute (with UseStateForUnknown). Tests build a
+// Plan that either leaves the field null (→ Create generates fresh) or
+// pre-populates it with a fixed UUID (→ Create reuses). The wire-side
+// captured Idempotency-Key header pins the actual behaviour against the
+// resolved state value.
 //
-//   - CreateRequest.Plan / CreateResponse.State: reachable. We build a
-//     tftypes.Value matching the schema's object type, wrap it in a
-//     tfsdk.Plan/State carrying the schema, and call Create/Read directly.
-//
-//   - CreateResponse.Private: *privatestate.ProviderData lives in the
-//     framework's internal package — no public constructor exists. In
-//     prod the framework initializes Private via EmptyProviderData
-//     (server_createresource.go:81-88); in tests it stays nil. The
-//     resource code guards SetKey on nil. We therefore cannot assert on
-//     resp.Private contents from a unit test, and we cannot pre-seed
-//     CreateRequest.Private — and in v1.19, CreateRequest has no Private
-//     field at all (only ReadRequest does, and even then only as opaque
-//     bytes via GetKey).
-//
-//     Implication for the matrix the task spec'd:
-//     - "resp.Private has idempotency_key set" is replaced with an
-//       on-the-wire assertion (Idempotency-Key header parses as UUID).
-//     - "Pre-populate req.Private with a known key, assert reuse" cannot
-//       be expressed — Create has no inbound Private surface. Surfaced in
-//       the report; design issue, not a client bug.
+// Note: UseStateForUnknown is a plan-time modifier. The hand-rolled
+// harness here doesn't run plan; it calls Create/Read directly. The
+// reuse semantics tested here therefore prove "Create reads from
+// plan.IdempotencyKey when present" — production wiring of "state
+// propagates into plan via UseStateForUnknown" is a framework guarantee
+// asserted only at the schema level (modifier presence).
 
 package provider
 
@@ -212,6 +203,7 @@ func TestAllocationResource_Schema_NoUnexpectedAttrs(t *testing.T) {
 		"id": true, "cidr": true, "status": true,
 		"observed_kind": true, "observed_id": true,
 		"fulfilled_at": true, "created_at": true, "released_at": true,
+		"idempotency_key": true,
 	}
 	for name := range s.Attributes {
 		if !want[name] {
@@ -298,6 +290,7 @@ type allocationFixtureValues struct {
 	FulfilledAt    tftypes.Value
 	CreatedAt      tftypes.Value
 	ReleasedAt     tftypes.Value
+	IdempotencyKey tftypes.Value
 }
 
 func resNullStr() tftypes.Value { return tftypes.NewValue(tftypes.String, nil) }
@@ -328,6 +321,9 @@ func defaultPlanValues() allocationFixtureValues {
 		FulfilledAt:    resNullStr(),
 		CreatedAt:      resNullStr(),
 		ReleasedAt:     resNullStr(),
+		// Default null → Create generates fresh. Tests that want to
+		// pin reuse pre-populate IdempotencyKey explicitly.
+		IdempotencyKey: resNullStr(),
 	}
 }
 
@@ -360,6 +356,7 @@ func buildAllocationObject(t *testing.T, fx allocationFixtureValues) (rschema.Sc
 		"fulfilled_at":    fx.FulfilledAt,
 		"created_at":      fx.CreatedAt,
 		"released_at":     fx.ReleasedAt,
+		"idempotency_key": fx.IdempotencyKey,
 	})
 	return schemaResp.Schema, raw
 }
@@ -490,6 +487,143 @@ func TestAllocationResource_Create_201Success(t *testing.T) {
 	}
 	if bodyShape.PrefixLen != 26 {
 		t.Fatalf("body.prefix_len: got %d", bodyShape.PrefixLen)
+	}
+}
+
+// TestAllocationResource_Schema_IdempotencyKey_Computed — pin the hidden
+// Computed attribute shape: Computed=true; Required=false; Optional=false;
+// Sensitive=false; UseStateForUnknown plan modifier present.
+func TestAllocationResource_Schema_IdempotencyKey_Computed(t *testing.T) {
+	s := loadResourceSchema(t)
+	a, ok := s.Attributes["idempotency_key"]
+	if !ok {
+		t.Fatal("idempotency_key: missing from schema")
+	}
+	sa, ok := a.(rschema.StringAttribute)
+	if !ok {
+		t.Fatalf("idempotency_key: got %T, want rschema.StringAttribute", a)
+	}
+	if !sa.Computed {
+		t.Fatal("idempotency_key: Computed=false, want true")
+	}
+	if sa.Required {
+		t.Fatal("idempotency_key: Required=true, want false (Computed-only)")
+	}
+	if sa.Optional {
+		t.Fatal("idempotency_key: Optional=true, want false (Computed-only)")
+	}
+	if sa.Sensitive {
+		t.Fatal("idempotency_key: Sensitive=true, want false (opaque UUID, not a credential)")
+	}
+	if !hasStringUseStateForUnknown(sa.PlanModifiers) {
+		t.Fatal("idempotency_key: missing stringplanmodifier.UseStateForUnknown plan modifier")
+	}
+}
+
+// hasStringUseStateForUnknown matches by description-substring, the same
+// pattern as isRequiresReplace. The framework's UseStateForUnknown
+// returns an unexported type whose Description (v1.19,
+// stringplanmodifier/use_state_for_unknown.go) is "Once set, the value
+// of this attribute in state will not change." We pin on "will not
+// change" — stable across the modifier's intent and unlikely to false-
+// positive on a future modifier.
+func hasStringUseStateForUnknown(pms []planmodifier.String) bool {
+	for _, p := range pms {
+		if isUseStateForUnknown(p) {
+			return true
+		}
+	}
+	return false
+}
+
+func isUseStateForUnknown(p describer) bool {
+	return strings.Contains(p.Description(context.Background()), "will not change")
+}
+
+// TestAllocationResource_Create_FreshGeneratesNewKey — when plan
+// IdempotencyKey is null, Create generates a fresh UUID; the wire-
+// captured header equals the UUID persisted into state.
+func TestAllocationResource_Create_FreshGeneratesNewKey(t *testing.T) {
+	var gotKey string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotKey = r.Header.Get("Idempotency-Key")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(fakeAllocation("allocated"))
+	}))
+	defer srv.Close()
+
+	fx := defaultPlanValues() // IdempotencyKey null
+	resp := callCreate(t, srv, fx)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Create diagnostics: %v", resp.Diagnostics)
+	}
+	if _, err := uuid.Parse(gotKey); err != nil {
+		t.Fatalf("wire Idempotency-Key %q: not a UUID: %v", gotKey, err)
+	}
+	m := readModelFromState(t, resp.State)
+	if m.IdempotencyKey.IsNull() || m.IdempotencyKey.IsUnknown() {
+		t.Fatal("state idempotency_key: null/unknown after Create; want generated UUID persisted")
+	}
+	if got := m.IdempotencyKey.ValueString(); got != gotKey {
+		t.Fatalf("state vs wire mismatch: state=%q wire=%q", got, gotKey)
+	}
+}
+
+// TestAllocationResource_Create_ReusesPriorStateKey — plan
+// IdempotencyKey pre-populated with a known UUID (mimics prior state
+// being carried in via UseStateForUnknown). Create must reuse it
+// verbatim on the wire AND persist it back into state.
+func TestAllocationResource_Create_ReusesPriorStateKey(t *testing.T) {
+	const fixedKey = "11111111-2222-3333-4444-555555555555"
+	var gotKey string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotKey = r.Header.Get("Idempotency-Key")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(fakeAllocation("allocated"))
+	}))
+	defer srv.Close()
+
+	fx := defaultPlanValues()
+	fx.IdempotencyKey = resStr(fixedKey)
+
+	resp := callCreate(t, srv, fx)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Create diagnostics: %v", resp.Diagnostics)
+	}
+	if gotKey != fixedKey {
+		t.Fatalf("wire Idempotency-Key: got %q, want prior-state value %q (Create regenerated instead of reusing)", gotKey, fixedKey)
+	}
+	m := readModelFromState(t, resp.State)
+	if got := m.IdempotencyKey.ValueString(); got != fixedKey {
+		t.Fatalf("state idempotency_key: got %q, want %q", got, fixedKey)
+	}
+}
+
+// TestAllocationResource_Read_PreservesKey — Read must NOT clobber the
+// state idempotency_key. The API never returns the raw key (server
+// stores only a hash), so client.Allocation has no idempotency_key
+// JSON field and populateFromAPI provably leaves it alone.
+func TestAllocationResource_Read_PreservesKey(t *testing.T) {
+	const fixedKey = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(fakeAllocation("fulfilled"))
+	}))
+	defer srv.Close()
+
+	fx := readFixture()
+	fx.IdempotencyKey = resStr(fixedKey)
+
+	resp := callRead(t, srv, fx)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Read diagnostics: %v", resp.Diagnostics)
+	}
+	m := readModelFromState(t, resp.State)
+	if got := m.IdempotencyKey.ValueString(); got != fixedKey {
+		t.Fatalf("state idempotency_key after Read: got %q, want preserved value %q", got, fixedKey)
 	}
 }
 

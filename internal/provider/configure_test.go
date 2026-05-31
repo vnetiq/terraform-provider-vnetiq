@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -329,4 +331,86 @@ func TestConfigure_TimeoutS_HCLOverride(t *testing.T) {
 	if got, want := c.Timeout(), 7*time.Second; got != want {
 		t.Fatalf("Timeout: got %v, want %v", got, want)
 	}
+}
+
+// ---------- explicit zero/negative retry_max / timeout_s rejection ----------
+//
+// Codex PR-C P2: client.New clamps non-positive RetryMax/TimeoutSec to
+// defaults internally, which is the correct internal contract. At the
+// provider layer, an HCL user who writes `retry_max = -5` or
+// `timeout_s = 0` deserves a clear diagnostic, not silent defaulting.
+// Configure now rejects explicit values < 1 with an AttributeError
+// targeting the offending attribute, and short-circuits so ResourceData
+// stays nil. Schema-validator path was considered but the existing
+// callConfigure harness exercises Configure directly (schema validators
+// fire pre-Configure, in the framework's ValidateConfig step); keeping
+// the guard in Configure means no new dep and uses the same harness.
+
+// assertSingleAttrError asserts the response carries exactly one error
+// diagnostic, that the diagnostic targets attrPath, and that ResourceData
+// is nil. Replaces ad-hoc Summary substring matching so the path is the
+// pinned contract.
+func assertSingleAttrError(t *testing.T, resp *provider.ConfigureResponse, attrPath path.Path) {
+	t.Helper()
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected diagnostics error; got none")
+	}
+	if resp.ResourceData != nil {
+		t.Fatalf("ResourceData: got %v; want nil on error", resp.ResourceData)
+	}
+	errs := resp.Diagnostics.Errors()
+	if n := len(errs); n != 1 {
+		t.Fatalf("error diagnostics: got %d, want 1 (%v)", n, errs)
+	}
+	wp, ok := errs[0].(diag.DiagnosticWithPath)
+	if !ok {
+		t.Fatalf("error diagnostic does not carry a path: %T (%v)", errs[0], errs[0])
+	}
+	if !wp.Path().Equal(attrPath) {
+		t.Fatalf("diagnostic path: got %s, want %s", wp.Path(), attrPath)
+	}
+}
+
+func TestConfigure_RetryMax_Zero(t *testing.T) {
+	clearEnv(t)
+	resp := callConfigure(t, fixtureCfg{
+		apiURL:   nullStr(),
+		apiToken: strV("vniq_test_xxx"),
+		retryMax: numV(0),
+		timeoutS: nullNum(),
+	})
+	assertSingleAttrError(t, resp, path.Root("retry_max"))
+}
+
+func TestConfigure_RetryMax_Negative(t *testing.T) {
+	clearEnv(t)
+	resp := callConfigure(t, fixtureCfg{
+		apiURL:   nullStr(),
+		apiToken: strV("vniq_test_xxx"),
+		retryMax: numV(-5),
+		timeoutS: nullNum(),
+	})
+	assertSingleAttrError(t, resp, path.Root("retry_max"))
+}
+
+func TestConfigure_TimeoutS_Zero(t *testing.T) {
+	clearEnv(t)
+	resp := callConfigure(t, fixtureCfg{
+		apiURL:   nullStr(),
+		apiToken: strV("vniq_test_xxx"),
+		retryMax: nullNum(),
+		timeoutS: numV(0),
+	})
+	assertSingleAttrError(t, resp, path.Root("timeout_s"))
+}
+
+func TestConfigure_TimeoutS_Negative(t *testing.T) {
+	clearEnv(t)
+	resp := callConfigure(t, fixtureCfg{
+		apiURL:   nullStr(),
+		apiToken: strV("vniq_test_xxx"),
+		retryMax: nullNum(),
+		timeoutS: numV(-30),
+	})
+	assertSingleAttrError(t, resp, path.Root("timeout_s"))
 }

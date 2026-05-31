@@ -68,11 +68,11 @@ func (p *vnetiqProvider) Schema(_ context.Context, _ provider.SchemaRequest, res
 			},
 			"retry_max": schema.Int64Attribute{
 				Optional:    true,
-				Description: "Maximum retries on 429 / 5xx responses. Defaults to 5.",
+				Description: "Maximum retries on 429 / 5xx responses. Defaults to 5. Must be >= 1 if explicitly set.",
 			},
 			"timeout_s": schema.Int64Attribute{
 				Optional:    true,
-				Description: "Per-request HTTP timeout in seconds. Defaults to 30.",
+				Description: "Per-request HTTP timeout in seconds. Defaults to 30. Must be >= 1 if explicitly set.",
 			},
 		},
 	}
@@ -128,13 +128,42 @@ func (p *vnetiqProvider) Configure(ctx context.Context, req provider.ConfigureRe
 
 	// retry_max / timeout_s: null/unknown → defaults; framework types
 	// surface absence explicitly so we don't conflate "0" with "unset".
+	//
+	// Codex PR-C P2: client.New treats non-positive RetryMax/TimeoutSec as
+	// "use default," which is the correct internal contract but a sharp
+	// edge at the HCL surface — a user who writes `retry_max = -5` or
+	// `timeout_s = 0` should see a clear diagnostic, not silent
+	// defaulting. We reject explicit values < 1 here so both diagnostics
+	// surface together when both attributes are bad, and short-circuit
+	// before client.New so ResourceData stays nil.
 	retryMax := client.DefaultRetryMax
 	if !data.RetryMax.IsNull() && !data.RetryMax.IsUnknown() {
-		retryMax = int(data.RetryMax.ValueInt64())
+		v := data.RetryMax.ValueInt64()
+		if v < 1 {
+			resp.Diagnostics.AddAttributeError(
+				path.Root("retry_max"),
+				"Invalid retry_max value",
+				"retry_max must be >= 1 when explicitly set; got a non-positive value. Leave the attribute unset to use the default (5).",
+			)
+		} else {
+			retryMax = int(v)
+		}
 	}
 	timeoutS := client.DefaultTimeoutSec
 	if !data.TimeoutS.IsNull() && !data.TimeoutS.IsUnknown() {
-		timeoutS = int(data.TimeoutS.ValueInt64())
+		v := data.TimeoutS.ValueInt64()
+		if v < 1 {
+			resp.Diagnostics.AddAttributeError(
+				path.Root("timeout_s"),
+				"Invalid timeout_s value",
+				"timeout_s must be >= 1 when explicitly set; got a non-positive value. Leave the attribute unset to use the default (30).",
+			)
+		} else {
+			timeoutS = int(v)
+		}
+	}
+	if resp.Diagnostics.HasError() {
+		return
 	}
 
 	c, err := client.New(client.Config{

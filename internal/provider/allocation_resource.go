@@ -430,17 +430,22 @@ func mapElementsToStringMap(_ context.Context, m types.Map) (map[string]string, 
 	return out, diags
 }
 
-// diagnoseAllocateError maps a typed sentinel from the client into an
-// attribute-scoped framework diagnostic. Shared by Create + Read because
-// both paths surface the same 401/403/etc shape; the only Create-only
-// codes (no_space, reservation_*, idempotency_key_released) won't fire
-// on Read so the branch falls through cleanly.
+// diagnoseAllocateError maps a typed sentinel from the client into a
+// framework diagnostic. Shared by Create + Read because both paths
+// surface the same 401/403/etc shape; the only Create-only codes
+// (no_space, reservation_*, idempotency_key_released) won't fire on
+// Read so the branch falls through cleanly.
 //
-// Note on path.Root("api_token"): the resource schema has no api_token
-// attribute (it lives on the provider), so the path won't resolve to a
-// concrete config location — it's a cosmetic affordance pointing the
-// user at the provider block. Acceptable per founder direction; revisit
-// if tfplugindocs / acceptance harness complains in PR-F.
+// Path policy:
+//   - reservation_id / organization_id ARE resource attributes, so the
+//     reservation_* and token_org_mismatch branches use AddAttributeError
+//     to highlight the offending field in CLI output.
+//   - api_token is NOT a resource attribute (it lives on the provider).
+//     ErrUnauthorized / ErrInsufficientScope therefore use AddError with
+//     no attribute path; the message points the user at the provider
+//     block / env var. Provider Configure() keeps its own
+//     path.Root("api_token") AttributeErrors — that path is genuine
+//     there.
 func diagnoseAllocateError(diags *diag.Diagnostics, err error) {
 	if err == nil {
 		return
@@ -493,11 +498,15 @@ func diagnoseAllocateError(diags *diag.Diagnostics, err error) {
 		)
 
 	case errors.Is(err, client.ErrInsufficientScope):
-		diags.AddAttributeError(
-			path.Root("api_token"),
-			"API token missing required scope",
-			"The configured api_token does not carry the allocations:create (Create) or allocations:read (Read) scope required for this resource. "+
-				"Issue a new token with the missing scope via the VNet IQ UI or the API token endpoint.",
+		// api_token is a provider attribute, not a resource attribute —
+		// AddError (no path) renders cleanly in the CLI. Provider
+		// Configure() retains its own path-scoped diagnostics where the
+		// attribute genuinely exists.
+		diags.AddError(
+			"Insufficient scope on API token",
+			"The configured API token does not have the scope required for this operation. "+
+				"vnetiq_allocation needs allocations:create / allocations:read / allocations:release scopes; "+
+				"verify the token's scopes on the Settings -> API Tokens page in the VNet IQ UI, then re-issue with the missing scope.",
 		)
 
 	case errors.Is(err, client.ErrTokenOrgMismatch):
@@ -509,11 +518,12 @@ func diagnoseAllocateError(diags *diag.Diagnostics, err error) {
 		)
 
 	case errors.Is(err, client.ErrUnauthorized):
-		diags.AddAttributeError(
-			path.Root("api_token"),
-			"API token rejected (bad, expired, or revoked)",
-			"The /v1 API rejected the api_token with HTTP 401. "+
-				"Re-issue the token via the VNet IQ UI or token endpoint, then update the provider block (or VNETIQ_API_TOKEN env var).",
+		// Same reasoning as ErrInsufficientScope: api_token isn't a
+		// resource attribute; surface as a generic Error.
+		diags.AddError(
+			"Authentication failed",
+			"The VNet IQ API rejected the credentials. "+
+				"Check that the api_token provider attribute (or VNETIQ_API_TOKEN env var) is set to a valid, non-revoked vniq_... token.",
 		)
 
 	default:

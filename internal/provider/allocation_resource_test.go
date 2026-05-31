@@ -823,6 +823,33 @@ func assertAttrErrorOnPath(t *testing.T, diags diag.Diagnostics, want path.Path)
 	t.Fatalf("no error diagnostic on path %s; errors=%v", want, diags.Errors())
 }
 
+// assertSingleErrorNoPath asserts there is exactly one error diagnostic
+// and that it has NO attribute path (i.e. AddError, not
+// AddAttributeError). The discriminator: AddAttributeError diagnostics
+// implement diag.DiagnosticWithPath; AddError diagnostics do not. Used
+// for resource-level auth failures whose offending field
+// (provider.api_token) lives outside the resource schema.
+//
+// If wantSummary or wantDetailSub is non-empty, also requires the
+// matching summary equality / detail substring.
+func assertSingleErrorNoPath(t *testing.T, diags diag.Diagnostics, wantSummary, wantDetailSub string) {
+	t.Helper()
+	errs := diags.Errors()
+	if len(errs) != 1 {
+		t.Fatalf("expected exactly 1 error diagnostic; got %d: %v", len(errs), errs)
+	}
+	d := errs[0]
+	if wp, ok := d.(diag.DiagnosticWithPath); ok {
+		t.Fatalf("expected pathless Error diagnostic; got AttributeError on path %s (summary=%q)", wp.Path(), d.Summary())
+	}
+	if wantSummary != "" && d.Summary() != wantSummary {
+		t.Fatalf("summary: got %q, want %q", d.Summary(), wantSummary)
+	}
+	if wantDetailSub != "" && !strings.Contains(d.Detail(), wantDetailSub) {
+		t.Fatalf("detail does not contain %q; got %q", wantDetailSub, d.Detail())
+	}
+}
+
 func TestAllocationResource_Create_ReservationNotFound(t *testing.T) {
 	srv := errorFixture(http.StatusNotFound, "reservation_not_found", "reservation not found", "")
 	defer srv.Close()
@@ -879,12 +906,26 @@ func TestAllocationResource_Create_IdempotencyKeyReleased(t *testing.T) {
 	}
 }
 
+// TestAllocationResource_Create_InsufficientScope — auth-class failures
+// inside Create render as pathless Errors (api_token isn't a resource
+// attribute). Detail mentions the missing scopes so the user can fix it.
 func TestAllocationResource_Create_InsufficientScope(t *testing.T) {
 	srv := errorFixture(http.StatusForbidden, "insufficient_scope", "missing scope", "")
 	defer srv.Close()
 
 	resp := callCreate(t, srv, defaultPlanValues())
-	assertAttrErrorOnPath(t, resp.Diagnostics, path.Root("api_token"))
+	assertSingleErrorNoPath(t, resp.Diagnostics, "Insufficient scope on API token", "allocations:")
+}
+
+// TestAllocationResource_Create_Unauthorized — same shape for the 401
+// branch. Detail names the env var and the token prefix so the user
+// knows where to look.
+func TestAllocationResource_Create_Unauthorized(t *testing.T) {
+	srv := errorFixture(http.StatusUnauthorized, "unauthenticated", "bad token", "")
+	defer srv.Close()
+
+	resp := callCreate(t, srv, defaultPlanValues())
+	assertSingleErrorNoPath(t, resp.Diagnostics, "Authentication failed", "VNETIQ_API_TOKEN")
 }
 
 func TestAllocationResource_Create_TokenOrgMismatch(t *testing.T) {
@@ -973,12 +1014,15 @@ func stateIsEmpty(t *testing.T, st tfsdk.State) bool {
 	return false
 }
 
+// TestAllocationResource_Read_Unauthorized — Read shares
+// diagnoseAllocateError with Create, so the 401 surface is also a
+// pathless Error.
 func TestAllocationResource_Read_Unauthorized(t *testing.T) {
 	srv := errorFixture(http.StatusUnauthorized, "unauthenticated", "bad token", "")
 	defer srv.Close()
 
 	resp := callRead(t, srv, readFixture())
-	assertAttrErrorOnPath(t, resp.Diagnostics, path.Root("api_token"))
+	assertSingleErrorNoPath(t, resp.Diagnostics, "Authentication failed", "VNETIQ_API_TOKEN")
 }
 
 // TestAllocationResource_Schema_RequiresReplaceCountSane — sanity-pin

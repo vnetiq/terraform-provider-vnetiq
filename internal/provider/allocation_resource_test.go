@@ -1,0 +1,918 @@
+// Package provider — unit tests for the vnetiq_allocation resource
+// (PR-D Create + Read).
+//
+// Harness: a hand-rolled tftypes harness mirrors the PR-C configure_test.go
+// pattern — terraform-plugin-testing isn't pulled in because (a) it
+// requires a real Terraform binary in PATH, (b) PR-D is still
+// pre-acceptance-sandbox per provider-plan.md §13.2, and (c) httptest
+// captures the wire side cleanly enough for full coverage.
+//
+// What the harness can and can't reach:
+//
+//   - CreateRequest.Plan / CreateResponse.State: reachable. We build a
+//     tftypes.Value matching the schema's object type, wrap it in a
+//     tfsdk.Plan/State carrying the schema, and call Create/Read directly.
+//
+//   - CreateResponse.Private: *privatestate.ProviderData lives in the
+//     framework's internal package — no public constructor exists. In
+//     prod the framework initializes Private via EmptyProviderData
+//     (server_createresource.go:81-88); in tests it stays nil. The
+//     resource code guards SetKey on nil. We therefore cannot assert on
+//     resp.Private contents from a unit test, and we cannot pre-seed
+//     CreateRequest.Private — and in v1.19, CreateRequest has no Private
+//     field at all (only ReadRequest does, and even then only as opaque
+//     bytes via GetKey).
+//
+//     Implication for the matrix the task spec'd:
+//     - "resp.Private has idempotency_key set" is replaced with an
+//       on-the-wire assertion (Idempotency-Key header parses as UUID).
+//     - "Pre-populate req.Private with a known key, assert reuse" cannot
+//       be expressed — Create has no inbound Private surface. Surfaced in
+//       the report; design issue, not a client bug.
+
+package provider
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/google/uuid"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	rschema "github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+
+	"github.com/sivakumar-stark/terraform-provider-vnetiq/internal/provider/client"
+)
+
+// --- common test ids ---
+
+const (
+	resTestOrgID = "0e7c3a3a-1111-2222-3333-444455556666"
+	resTestResID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+	resTestAllID = "12345678-1234-1234-1234-123456789012"
+)
+
+// --- schema introspection helpers ---
+
+func loadResourceSchema(t *testing.T) rschema.Schema {
+	t.Helper()
+	r := NewAllocationResource()
+	resp := &resource.SchemaResponse{}
+	r.Schema(context.Background(), resource.SchemaRequest{}, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Schema diagnostics: %v", resp.Diagnostics)
+	}
+	return resp.Schema
+}
+
+// --- schema tests ---
+
+// TestAllocationResource_Schema_HasRequiredAttrs — organization_id,
+// reservation_id, prefix_len are all Required with RequiresReplace.
+func TestAllocationResource_Schema_HasRequiredAttrs(t *testing.T) {
+	s := loadResourceSchema(t)
+
+	type expectation struct {
+		name       string
+		wantString bool
+	}
+	cases := []expectation{
+		{"organization_id", true},
+		{"reservation_id", true},
+		{"prefix_len", false},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			attr, ok := s.Attributes[tc.name]
+			if !ok {
+				t.Fatalf("%s: missing from schema", tc.name)
+			}
+			if tc.wantString {
+				sa, ok := attr.(rschema.StringAttribute)
+				if !ok {
+					t.Fatalf("%s: got %T, want rschema.StringAttribute", tc.name, attr)
+				}
+				if !sa.Required {
+					t.Fatalf("%s: Required=false, want true", tc.name)
+				}
+				if !hasStringRequiresReplace(sa.PlanModifiers) {
+					t.Fatalf("%s: missing stringplanmodifier.RequiresReplace", tc.name)
+				}
+			} else {
+				ia, ok := attr.(rschema.Int64Attribute)
+				if !ok {
+					t.Fatalf("%s: got %T, want rschema.Int64Attribute", tc.name, attr)
+				}
+				if !ia.Required {
+					t.Fatalf("%s: Required=false, want true", tc.name)
+				}
+				if !hasInt64RequiresReplace(ia.PlanModifiers) {
+					t.Fatalf("%s: missing int64planmodifier.RequiresReplace", tc.name)
+				}
+			}
+		})
+	}
+}
+
+// TestAllocationResource_Schema_HasOptionalAttrs — label + metadata are
+// Optional with RequiresReplace, exposed at the planning surface.
+func TestAllocationResource_Schema_HasOptionalAttrs(t *testing.T) {
+	s := loadResourceSchema(t)
+
+	t.Run("label", func(t *testing.T) {
+		a, ok := s.Attributes["label"]
+		if !ok {
+			t.Fatal("label: missing")
+		}
+		sa, ok := a.(rschema.StringAttribute)
+		if !ok {
+			t.Fatalf("label: got %T", a)
+		}
+		if !sa.Optional {
+			t.Fatal("label: Optional=false")
+		}
+		if sa.Required {
+			t.Fatal("label: Required=true")
+		}
+		if !hasStringRequiresReplace(sa.PlanModifiers) {
+			t.Fatal("label: missing RequiresReplace")
+		}
+	})
+
+	t.Run("metadata", func(t *testing.T) {
+		a, ok := s.Attributes["metadata"]
+		if !ok {
+			t.Fatal("metadata: missing")
+		}
+		ma, ok := a.(rschema.MapAttribute)
+		if !ok {
+			t.Fatalf("metadata: got %T", a)
+		}
+		if !ma.Optional {
+			t.Fatal("metadata: Optional=false")
+		}
+		if ma.Required {
+			t.Fatal("metadata: Required=true")
+		}
+		if ma.ElementType != types.StringType {
+			t.Fatalf("metadata: ElementType=%v, want StringType", ma.ElementType)
+		}
+		if !hasMapRequiresReplace(ma.PlanModifiers) {
+			t.Fatal("metadata: missing RequiresReplace")
+		}
+	})
+}
+
+// TestAllocationResource_Schema_HasComputedAttrs — every server-returned
+// field is Computed and not Required/Optional.
+func TestAllocationResource_Schema_HasComputedAttrs(t *testing.T) {
+	s := loadResourceSchema(t)
+	want := []string{"id", "cidr", "status", "observed_kind", "observed_id", "fulfilled_at", "created_at", "released_at"}
+	for _, name := range want {
+		name := name
+		t.Run(name, func(t *testing.T) {
+			a, ok := s.Attributes[name]
+			if !ok {
+				t.Fatalf("%s: missing", name)
+			}
+			sa, ok := a.(rschema.StringAttribute)
+			if !ok {
+				t.Fatalf("%s: got %T, want StringAttribute", name, a)
+			}
+			if !sa.Computed {
+				t.Fatalf("%s: Computed=false", name)
+			}
+			if sa.Required || sa.Optional {
+				t.Fatalf("%s: Required=%v Optional=%v, want both false", name, sa.Required, sa.Optional)
+			}
+		})
+	}
+}
+
+// TestAllocationResource_Schema_NoUnexpectedAttrs — pin the exact attribute
+// set so a stray addition has to come through a deliberate test update.
+func TestAllocationResource_Schema_NoUnexpectedAttrs(t *testing.T) {
+	s := loadResourceSchema(t)
+	want := map[string]bool{
+		"organization_id": true, "reservation_id": true, "prefix_len": true,
+		"label": true, "metadata": true,
+		"id": true, "cidr": true, "status": true,
+		"observed_kind": true, "observed_id": true,
+		"fulfilled_at": true, "created_at": true, "released_at": true,
+	}
+	for name := range s.Attributes {
+		if !want[name] {
+			t.Fatalf("unexpected attribute in schema: %q", name)
+		}
+		delete(want, name)
+	}
+	if len(want) > 0 {
+		missing := make([]string, 0, len(want))
+		for k := range want {
+			missing = append(missing, k)
+		}
+		t.Fatalf("schema missing attributes: %v", missing)
+	}
+}
+
+// describer is implemented by every framework planmodifier (string,
+// int64, map). Using a small interface lets one helper handle all three
+// without reflection.
+type describer interface {
+	Description(context.Context) string
+}
+
+// hasStringRequiresReplace returns true if any planmodifier in the slice
+// matches the framework's RequiresReplace shape. We assert by
+// Description() substring rather than concrete type because the
+// framework's RequiresReplace returns an unexported type per attr kind;
+// the description is stable ("...will require replacement") across
+// string/int64/map variants.
+func hasStringRequiresReplace(pms []planmodifier.String) bool {
+	for _, p := range pms {
+		if isRequiresReplace(p) {
+			return true
+		}
+	}
+	return false
+}
+func hasInt64RequiresReplace(pms []planmodifier.Int64) bool {
+	for _, p := range pms {
+		if isRequiresReplace(p) {
+			return true
+		}
+	}
+	return false
+}
+func hasMapRequiresReplace(pms []planmodifier.Map) bool {
+	for _, p := range pms {
+		if isRequiresReplace(p) {
+			return true
+		}
+	}
+	return false
+}
+
+// isRequiresReplace looks for the framework's stock RequiresReplace
+// description string, which (per stringplanmodifier/requires_replace.go
+// in v1.19) is "If the value of this attribute changes, Terraform will
+// destroy and recreate the resource." We match on the stable phrase
+// "destroy and recreate" which is identical across string/int64/map
+// variants and avoids being fooled by a future modifier whose
+// description merely contains "replace" in passing.
+func isRequiresReplace(p describer) bool {
+	desc := p.Description(context.Background())
+	return strings.Contains(desc, "destroy and recreate")
+}
+
+// --- CRUD harness ---
+
+// allocationFixtureValues collects the tftypes.Values that will populate
+// the Plan or State object. Computed-only fields default to nullStr() on
+// the Plan; Create overwrites them via populateFromAPI. Required values
+// must be non-null on the Plan; tests can leave Optional null.
+type allocationFixtureValues struct {
+	OrganizationID tftypes.Value
+	ReservationID  tftypes.Value
+	PrefixLen      tftypes.Value
+	Label          tftypes.Value
+	Metadata       tftypes.Value
+	ID             tftypes.Value
+	CIDR           tftypes.Value
+	Status         tftypes.Value
+	ObservedKind   tftypes.Value
+	ObservedID     tftypes.Value
+	FulfilledAt    tftypes.Value
+	CreatedAt      tftypes.Value
+	ReleasedAt     tftypes.Value
+}
+
+func resNullStr() tftypes.Value { return tftypes.NewValue(tftypes.String, nil) }
+func resNullNum() tftypes.Value { return tftypes.NewValue(tftypes.Number, nil) }
+func resNullMap() tftypes.Value {
+	return tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, nil)
+}
+func resStr(s string) tftypes.Value { return tftypes.NewValue(tftypes.String, s) }
+func resInt(n int64) tftypes.Value  { return tftypes.NewValue(tftypes.Number, n) }
+
+// defaultPlanValues builds a Plan with the three Required attributes
+// populated and Optional/Computed left null. Required attributes that
+// stay null would make req.Plan.Get fail validation upstream of the
+// resource — the framework's Plan-level checks fire in prod ApplyChange
+// but not in our hand-rolled harness, so we set them explicitly.
+func defaultPlanValues() allocationFixtureValues {
+	return allocationFixtureValues{
+		OrganizationID: resStr(resTestOrgID),
+		ReservationID:  resStr(resTestResID),
+		PrefixLen:      resInt(26),
+		Label:          resNullStr(),
+		Metadata:       resNullMap(),
+		ID:             resNullStr(),
+		CIDR:           resNullStr(),
+		Status:         resNullStr(),
+		ObservedKind:   resNullStr(),
+		ObservedID:     resNullStr(),
+		FulfilledAt:    resNullStr(),
+		CreatedAt:      resNullStr(),
+		ReleasedAt:     resNullStr(),
+	}
+}
+
+// buildPlanState constructs a tfsdk.Plan / tfsdk.State carrying the
+// resource schema, populated from the supplied fixture values. The
+// framework's Plan.Get / State.Set both need the schema attached.
+func buildAllocationObject(t *testing.T, fx allocationFixtureValues) (rschema.Schema, tftypes.Value) {
+	t.Helper()
+	r := NewAllocationResource()
+	schemaResp := &resource.SchemaResponse{}
+	r.Schema(context.Background(), resource.SchemaRequest{}, schemaResp)
+	if schemaResp.Diagnostics.HasError() {
+		t.Fatalf("Schema: %v", schemaResp.Diagnostics)
+	}
+	objType, ok := schemaResp.Schema.Type().TerraformType(context.Background()).(tftypes.Object)
+	if !ok {
+		t.Fatalf("schema TerraformType is not tftypes.Object: %T", schemaResp.Schema.Type().TerraformType(context.Background()))
+	}
+	raw := tftypes.NewValue(objType, map[string]tftypes.Value{
+		"organization_id": fx.OrganizationID,
+		"reservation_id":  fx.ReservationID,
+		"prefix_len":      fx.PrefixLen,
+		"label":           fx.Label,
+		"metadata":        fx.Metadata,
+		"id":              fx.ID,
+		"cidr":            fx.CIDR,
+		"status":          fx.Status,
+		"observed_kind":   fx.ObservedKind,
+		"observed_id":     fx.ObservedID,
+		"fulfilled_at":    fx.FulfilledAt,
+		"created_at":      fx.CreatedAt,
+		"released_at":     fx.ReleasedAt,
+	})
+	return schemaResp.Schema, raw
+}
+
+// configuredResource builds a Configure()'d allocationResource pointing
+// at the given test server. Mirrors the client.Client wiring the
+// provider does in Configure() but skips the env+HCL plumbing.
+func configuredResource(t *testing.T, srv *httptest.Server) *allocationResource {
+	t.Helper()
+	c, err := client.New(client.Config{
+		BaseURL:  srv.URL,
+		APIToken: "vniq_test_token_value",
+		RetryMax: 5,
+	})
+	if err != nil {
+		t.Fatalf("client.New: %v", err)
+	}
+	r := NewAllocationResource().(*allocationResource)
+	r.client = c
+	return r
+}
+
+// callCreate runs Create end-to-end against the given server. fx
+// populates the Plan; the resp is returned for assertions.
+func callCreate(t *testing.T, srv *httptest.Server, fx allocationFixtureValues) *resource.CreateResponse {
+	t.Helper()
+	r := configuredResource(t, srv)
+	schema, raw := buildAllocationObject(t, fx)
+	req := resource.CreateRequest{
+		Plan: tfsdk.Plan{Schema: schema, Raw: raw},
+	}
+	// State must carry the schema so resp.State.Set works.
+	resp := &resource.CreateResponse{
+		State: tfsdk.State{Schema: schema, Raw: tftypes.NewValue(schema.Type().TerraformType(context.Background()), nil)},
+	}
+	r.Create(context.Background(), req, resp)
+	return resp
+}
+
+// callRead runs Read end-to-end. State is pre-populated from fx.
+func callRead(t *testing.T, srv *httptest.Server, fx allocationFixtureValues) *resource.ReadResponse {
+	t.Helper()
+	r := configuredResource(t, srv)
+	schema, raw := buildAllocationObject(t, fx)
+	req := resource.ReadRequest{
+		State: tfsdk.State{Schema: schema, Raw: raw},
+	}
+	resp := &resource.ReadResponse{
+		State: tfsdk.State{Schema: schema, Raw: raw},
+	}
+	r.Read(context.Background(), req, resp)
+	return resp
+}
+
+// readModelFromState decodes the post-call State into our typed model so
+// tests can assert on individual fields.
+func readModelFromState(t *testing.T, st tfsdk.State) allocationResourceModel {
+	t.Helper()
+	var m allocationResourceModel
+	diags := st.Get(context.Background(), &m)
+	if diags.HasError() {
+		t.Fatalf("State.Get: %v", diags)
+	}
+	return m
+}
+
+// --- Create tests ---
+
+// fakeAllocation builds the canonical "fresh" /v1 response body shape.
+func fakeAllocation(status string) client.Allocation {
+	createdAt := "2026-05-31T12:00:00Z"
+	return client.Allocation{
+		ID:            resTestAllID,
+		ReservationID: resTestResID,
+		CIDR:          "10.0.0.0/26",
+		PrefixLen:     26,
+		Status:        status,
+		CreatedAt:     createdAt,
+	}
+}
+
+// TestAllocationResource_Create_201Success — happy path. Computed fields
+// populate; the wire-captured Idempotency-Key is a valid UUID.
+func TestAllocationResource_Create_201Success(t *testing.T) {
+	var gotKey string
+	var bodyShape client.AllocateRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotKey = r.Header.Get("Idempotency-Key")
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &bodyShape)
+
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(fakeAllocation("allocated"))
+	}))
+	defer srv.Close()
+
+	resp := callCreate(t, srv, defaultPlanValues())
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Create diagnostics: %v", resp.Diagnostics)
+	}
+
+	m := readModelFromState(t, resp.State)
+	if got := m.ID.ValueString(); got != resTestAllID {
+		t.Fatalf("id: got %q, want %q", got, resTestAllID)
+	}
+	if got := m.CIDR.ValueString(); got != "10.0.0.0/26" {
+		t.Fatalf("cidr: got %q", got)
+	}
+	if got := m.Status.ValueString(); got != "allocated" {
+		t.Fatalf("status: got %q", got)
+	}
+	if got := m.CreatedAt.ValueString(); got == "" {
+		t.Fatal("created_at: empty")
+	}
+	// Nullable computed fields stay null when the API omitted them.
+	if !m.ObservedKind.IsNull() {
+		t.Fatalf("observed_kind: got %v, want null", m.ObservedKind)
+	}
+	if !m.FulfilledAt.IsNull() {
+		t.Fatalf("fulfilled_at: got %v, want null", m.FulfilledAt)
+	}
+	// Wire key is a UUID — Note: cannot assert resp.Private directly
+	// because framework's privatestate is internal and resp.Private is
+	// nil in this harness. See file-header comment.
+	if _, err := uuid.Parse(gotKey); err != nil {
+		t.Fatalf("Idempotency-Key %q: not a UUID: %v", gotKey, err)
+	}
+	if bodyShape.PrefixLen != 26 {
+		t.Fatalf("body.prefix_len: got %d", bodyShape.PrefixLen)
+	}
+}
+
+// TestAllocationResource_Create_GeneratesUUIDIdempotencyKey — keyed on
+// the wire, the captured Idempotency-Key parses as a canonical UUID.
+// Stronger than checking private state because it asserts the actual
+// header the API saw.
+func TestAllocationResource_Create_GeneratesUUIDIdempotencyKey(t *testing.T) {
+	var gotKey string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotKey = r.Header.Get("Idempotency-Key")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(fakeAllocation("allocated"))
+	}))
+	defer srv.Close()
+
+	resp := callCreate(t, srv, defaultPlanValues())
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Create diagnostics: %v", resp.Diagnostics)
+	}
+	if _, err := uuid.Parse(gotKey); err != nil {
+		t.Fatalf("Idempotency-Key %q: not a UUID: %v", gotKey, err)
+	}
+}
+
+// TestAllocationResource_Create_200IdempotentReplay — server returns 200,
+// not 201; we still treat it as success and populate the same state.
+func TestAllocationResource_Create_200IdempotentReplay(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK) // idempotent replay
+		_ = json.NewEncoder(w).Encode(fakeAllocation("allocated"))
+	}))
+	defer srv.Close()
+
+	resp := callCreate(t, srv, defaultPlanValues())
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Create diagnostics: %v", resp.Diagnostics)
+	}
+	m := readModelFromState(t, resp.State)
+	if got := m.ID.ValueString(); got != resTestAllID {
+		t.Fatalf("id: got %q", got)
+	}
+}
+
+// TestAllocationResource_Create_PersistsKeyAcrossRetries — client-layer
+// retry on 500-then-201 reuses the SAME Idempotency-Key header on both
+// fixture hits, proving client.do replays headers across the retry loop
+// (the do() body-capture also re-attaches headers because the loop owns
+// a single *http.Request that keeps them once set).
+//
+// If the client ever regresses and drops the key on retry, the assertion
+// here fires before the production behavior breaks.
+func TestAllocationResource_Create_PersistsKeyAcrossRetries(t *testing.T) {
+	var hits int32
+	var firstKey, secondKey string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := atomic.AddInt32(&hits, 1)
+		key := r.Header.Get("Idempotency-Key")
+		switch n {
+		case 1:
+			firstKey = key
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":{"code":"internal","message":"flake"}}`))
+		case 2:
+			secondKey = key
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(fakeAllocation("allocated"))
+		default:
+			t.Errorf("unexpected hit count %d", n)
+		}
+	}))
+	defer srv.Close()
+
+	resp := callCreate(t, srv, defaultPlanValues())
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Create diagnostics: %v", resp.Diagnostics)
+	}
+	if hits != 2 {
+		t.Fatalf("hits: got %d, want 2 (500 then 201)", hits)
+	}
+	if firstKey == "" || secondKey == "" {
+		t.Fatalf("captured keys empty: first=%q second=%q", firstKey, secondKey)
+	}
+	if firstKey != secondKey {
+		t.Fatalf("Idempotency-Key changed across retry: first=%q second=%q (client.do should replay headers)", firstKey, secondKey)
+	}
+	if _, err := uuid.Parse(firstKey); err != nil {
+		t.Fatalf("first key %q is not a UUID: %v", firstKey, err)
+	}
+}
+
+// TestAllocationResource_Create_ForwardsBody — label + metadata flow
+// through to the wire. Covers the types.Map → map[string]string
+// conversion path that the advisor flagged might be tricky.
+func TestAllocationResource_Create_ForwardsBody(t *testing.T) {
+	var bodyShape client.AllocateRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &bodyShape)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(fakeAllocation("allocated"))
+	}))
+	defer srv.Close()
+
+	fx := defaultPlanValues()
+	fx.Label = resStr("app-tier")
+	fx.Metadata = tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, map[string]tftypes.Value{
+		"env":   resStr("prod"),
+		"owner": resStr("ops"),
+	})
+
+	resp := callCreate(t, srv, fx)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Create diagnostics: %v", resp.Diagnostics)
+	}
+	if bodyShape.Label == nil || *bodyShape.Label != "app-tier" {
+		t.Fatalf("label: got %v", bodyShape.Label)
+	}
+	if got := bodyShape.Metadata["env"]; got != "prod" {
+		t.Fatalf("metadata.env: got %q", got)
+	}
+	if got := bodyShape.Metadata["owner"]; got != "ops" {
+		t.Fatalf("metadata.owner: got %q", got)
+	}
+}
+
+// TestAllocationResource_Create_PreservesPlanFields — label/metadata on
+// the post-state mirror the plan; populateFromAPI must NOT overwrite
+// config-set fields (advisor #2). Use a server that echoes a different
+// label to prove the resource doesn't trust it.
+func TestAllocationResource_Create_PreservesPlanFields(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Server returns a DIFFERENT label; our state must keep the
+		// plan's value (the schema marks label Optional, not Computed).
+		echo := fakeAllocation("allocated")
+		sneaky := "evil-server-label"
+		echo.Label = &sneaky
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(echo)
+	}))
+	defer srv.Close()
+
+	fx := defaultPlanValues()
+	fx.Label = resStr("user-label")
+
+	resp := callCreate(t, srv, fx)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Create diagnostics: %v", resp.Diagnostics)
+	}
+	m := readModelFromState(t, resp.State)
+	if got := m.Label.ValueString(); got != "user-label" {
+		t.Fatalf("label after Create: got %q, want plan value %q (server echo must not overwrite)", got, "user-label")
+	}
+}
+
+// errorFixture returns an httptest server that always responds with a
+// /v1 envelope at the given status + code. Used for the sentinel matrix.
+func errorFixture(status int, code, message, largestAvailable string) *httptest.Server {
+	body := map[string]any{
+		"error": map[string]any{
+			"code":    code,
+			"message": message,
+		},
+	}
+	if largestAvailable != "" {
+		body["error"].(map[string]any)["largest_available"] = largestAvailable
+	}
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(body)
+	}))
+}
+
+// assertAttrErrorOnPath walks diags for a single error with the given
+// path. Mirrors PR-C's assertSingleAttrError but locally because
+// configure_test.go's helper is private to its TU.
+func assertAttrErrorOnPath(t *testing.T, diags diag.Diagnostics, want path.Path) {
+	t.Helper()
+	if !diags.HasError() {
+		t.Fatal("expected at least one error diagnostic; got none")
+	}
+	for _, d := range diags.Errors() {
+		wp, ok := d.(diag.DiagnosticWithPath)
+		if !ok {
+			continue
+		}
+		if wp.Path().Equal(want) {
+			return
+		}
+	}
+	t.Fatalf("no error diagnostic on path %s; errors=%v", want, diags.Errors())
+}
+
+func TestAllocationResource_Create_ReservationNotFound(t *testing.T) {
+	srv := errorFixture(http.StatusNotFound, "reservation_not_found", "reservation not found", "")
+	defer srv.Close()
+
+	resp := callCreate(t, srv, defaultPlanValues())
+	assertAttrErrorOnPath(t, resp.Diagnostics, path.Root("reservation_id"))
+}
+
+func TestAllocationResource_Create_ReservationClosed(t *testing.T) {
+	srv := errorFixture(http.StatusConflict, "reservation_closed", "reservation is closed", "")
+	defer srv.Close()
+
+	resp := callCreate(t, srv, defaultPlanValues())
+	assertAttrErrorOnPath(t, resp.Diagnostics, path.Root("reservation_id"))
+}
+
+func TestAllocationResource_Create_NoSpace_LargestAvailableInDiag(t *testing.T) {
+	srv := errorFixture(http.StatusUnprocessableEntity, "no_space", "no free block", "10.0.0.0/27")
+	defer srv.Close()
+
+	resp := callCreate(t, srv, defaultPlanValues())
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected diagnostics error; got none")
+	}
+	found := false
+	for _, d := range resp.Diagnostics.Errors() {
+		if strings.Contains(d.Detail(), "10.0.0.0/27") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected largest_available 10.0.0.0/27 in diagnostic Detail; got %v", resp.Diagnostics.Errors())
+	}
+}
+
+func TestAllocationResource_Create_IdempotencyKeyReleased(t *testing.T) {
+	srv := errorFixture(http.StatusConflict, "idempotency_key_released", "released key", "")
+	defer srv.Close()
+
+	resp := callCreate(t, srv, defaultPlanValues())
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected diagnostics error; got none")
+	}
+	found := false
+	for _, d := range resp.Diagnostics.Errors() {
+		if strings.Contains(strings.ToLower(d.Detail()), "taint") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected 'taint' guidance in diagnostic; got %v", resp.Diagnostics.Errors())
+	}
+}
+
+func TestAllocationResource_Create_InsufficientScope(t *testing.T) {
+	srv := errorFixture(http.StatusForbidden, "insufficient_scope", "missing scope", "")
+	defer srv.Close()
+
+	resp := callCreate(t, srv, defaultPlanValues())
+	assertAttrErrorOnPath(t, resp.Diagnostics, path.Root("api_token"))
+}
+
+func TestAllocationResource_Create_TokenOrgMismatch(t *testing.T) {
+	srv := errorFixture(http.StatusForbidden, "token_org_mismatch", "org mismatch", "")
+	defer srv.Close()
+
+	resp := callCreate(t, srv, defaultPlanValues())
+	assertAttrErrorOnPath(t, resp.Diagnostics, path.Root("organization_id"))
+}
+
+// --- Read tests ---
+
+// readFixture pre-populates the State with the canonical resource-under-
+// test ids so a subsequent Read can refresh them.
+func readFixture() allocationFixtureValues {
+	fx := defaultPlanValues()
+	fx.ID = resStr(resTestAllID)
+	// CreatedAt must be non-null on the post-Create state; we model that
+	// by setting it on the fx that mimics a post-Create state.
+	fx.CreatedAt = resStr("2026-05-31T12:00:00Z")
+	fx.CIDR = resStr("10.0.0.0/26")
+	fx.Status = resStr("allocated")
+	return fx
+}
+
+// TestAllocationResource_Read_Success — refresh after a server-side
+// allocated → fulfilled flip. State carries the new status; the plan-
+// set attributes survive unchanged.
+func TestAllocationResource_Read_Success(t *testing.T) {
+	fulfilledAt := "2026-05-31T13:00:00Z"
+	kind := "subnet"
+	id := "ssss0000-0000-0000-0000-000000000001"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		alloc := fakeAllocation("fulfilled")
+		alloc.FulfilledAt = &fulfilledAt
+		alloc.ObservedKind = &kind
+		alloc.ObservedID = &id
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(alloc)
+	}))
+	defer srv.Close()
+
+	resp := callRead(t, srv, readFixture())
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Read diagnostics: %v", resp.Diagnostics)
+	}
+	m := readModelFromState(t, resp.State)
+	if got := m.Status.ValueString(); got != "fulfilled" {
+		t.Fatalf("status: got %q, want fulfilled (allocated → fulfilled flip)", got)
+	}
+	if got := m.ObservedKind.ValueString(); got != "subnet" {
+		t.Fatalf("observed_kind: got %q", got)
+	}
+	if got := m.FulfilledAt.ValueString(); got != fulfilledAt {
+		t.Fatalf("fulfilled_at: got %q", got)
+	}
+	if got := m.OrganizationID.ValueString(); got != resTestOrgID {
+		t.Fatalf("organization_id changed: got %q (Read must not mutate plan-set ids)", got)
+	}
+}
+
+// TestAllocationResource_Read_404RemovesFromState — when the allocation
+// vanished server-side, Read clears State so Terraform plans recreation.
+func TestAllocationResource_Read_404RemovesFromState(t *testing.T) {
+	srv := errorFixture(http.StatusNotFound, "allocation_not_found", "allocation not found", "")
+	defer srv.Close()
+
+	resp := callRead(t, srv, readFixture())
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Read diagnostics (should be empty on 404 → drop): %v", resp.Diagnostics)
+	}
+	// After RemoveResource, the state Raw is null. Decode and check.
+	if !stateIsEmpty(t, resp.State) {
+		t.Fatal("State not cleared after 404; expected RemoveResource to drop it")
+	}
+}
+
+// stateIsEmpty returns true when State.Raw is null at the object level
+// — i.e. State.RemoveResource was called.
+func stateIsEmpty(t *testing.T, st tfsdk.State) bool {
+	t.Helper()
+	if st.Raw.IsNull() {
+		return true
+	}
+	return false
+}
+
+func TestAllocationResource_Read_Unauthorized(t *testing.T) {
+	srv := errorFixture(http.StatusUnauthorized, "unauthenticated", "bad token", "")
+	defer srv.Close()
+
+	resp := callRead(t, srv, readFixture())
+	assertAttrErrorOnPath(t, resp.Diagnostics, path.Root("api_token"))
+}
+
+// TestAllocationResource_Schema_RequiresReplaceCountSane — sanity-pin
+// that each Required / Optional attribute carries exactly one plan
+// modifier (the RequiresReplace one). Catches a future refactor that
+// silently adds an UseStateForUnknown without removing the (now stale)
+// match in hasStringRequiresReplace's substring scan.
+func TestAllocationResource_Schema_RequiresReplaceCountSane(t *testing.T) {
+	s := loadResourceSchema(t)
+	stringAttrs := []string{"organization_id", "reservation_id", "label"}
+	for _, name := range stringAttrs {
+		name := name
+		t.Run("string/"+name, func(t *testing.T) {
+			sa := s.Attributes[name].(rschema.StringAttribute)
+			if got := len(sa.PlanModifiers); got != 1 {
+				t.Fatalf("%s: PlanModifiers count %d, want 1 (only RequiresReplace)", name, got)
+			}
+		})
+	}
+	t.Run("int64/prefix_len", func(t *testing.T) {
+		ia := s.Attributes["prefix_len"].(rschema.Int64Attribute)
+		if got := len(ia.PlanModifiers); got != 1 {
+			t.Fatalf("prefix_len: PlanModifiers count %d, want 1", got)
+		}
+	})
+	t.Run("map/metadata", func(t *testing.T) {
+		ma := s.Attributes["metadata"].(rschema.MapAttribute)
+		if got := len(ma.PlanModifiers); got != 1 {
+			t.Fatalf("metadata: PlanModifiers count %d, want 1", got)
+		}
+	})
+}
+
+// --- provider Resources() integration ---
+
+// TestProvider_Resources_HasAllocation — the provider's Resources()
+// slice contains vnetiq_allocation. Without this, NewAllocationResource
+// could exist but never be registered.
+func TestProvider_Resources_HasAllocation(t *testing.T) {
+	p := New().(*vnetiqProvider)
+	resources := p.Resources(context.Background())
+	if len(resources) == 0 {
+		t.Fatal("Resources(): empty; want at least vnetiq_allocation")
+	}
+	found := false
+	for _, fn := range resources {
+		r := fn()
+		mResp := &resource.MetadataResponse{}
+		r.Metadata(context.Background(), resource.MetadataRequest{ProviderTypeName: "vnetiq"}, mResp)
+		if mResp.TypeName == "vnetiq_allocation" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("vnetiq_allocation not registered in provider.Resources()")
+	}
+}
+
+// --- enforce the attr.Type contract on metadata elements ---
+//
+// types.MapType's element type is attr.Type — quick sanity that we
+// installed types.StringType, not something else.
+func TestAllocationResource_Schema_MetadataElementType(t *testing.T) {
+	s := loadResourceSchema(t)
+	ma := s.Attributes["metadata"].(rschema.MapAttribute)
+	var _ attr.Type = ma.ElementType // compile-time conformance
+	if ma.ElementType != types.StringType {
+		t.Fatalf("metadata element type: %v, want types.StringType", ma.ElementType)
+	}
+}

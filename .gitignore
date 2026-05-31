@@ -1,0 +1,18 @@
+# Go
+*.test
+*.exe
+*.out
+/dist/
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.backup
+.terraformrc
+
+# Editors
+.idea/
+.vscode/
+
+# Dependencies
+vendor/

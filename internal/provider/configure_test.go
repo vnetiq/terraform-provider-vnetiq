@@ -1,0 +1,332 @@
+package provider
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/hashicorp/terraform-plugin-framework/provider"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+
+	"github.com/sivakumar-stark/terraform-provider-vnetiq/internal/provider/client"
+)
+
+// ---------- harness ----------
+//
+// Why a hand-rolled harness instead of terraform-plugin-testing /
+// resource.UnitTest:
+//   - Configure can be exercised by constructing a provider.ConfigureRequest
+//     directly; we avoid pulling in a multi-dep harness for a unit test.
+//   - resource.UnitTest expects at least one registered resource (PR-D's
+//     surface) and a real Terraform binary in PATH. PR-C ships no
+//     resource yet, and CI Windows runners can't be relied on for
+//     terraform-exec.
+//
+// The framework requires every attribute in the schema's object type to
+// be present in the constructed tftypes.Value, even when the value is
+// null. mustObject below enforces that explicitly.
+
+// mustConfig builds a tfsdk.Config matching the provider schema, with
+// each attribute either null (when fs.<name>.set == false) or set to
+// the supplied tftypes value. Omitting an attribute from the object
+// would crash inside tftypes.NewValue.
+type fixtureCfg struct {
+	apiURL   tftypes.Value
+	apiToken tftypes.Value
+	retryMax tftypes.Value
+	timeoutS tftypes.Value
+}
+
+func nullStr() tftypes.Value { return tftypes.NewValue(tftypes.String, nil) }
+func nullNum() tftypes.Value { return tftypes.NewValue(tftypes.Number, nil) }
+func strV(s string) tftypes.Value {
+	return tftypes.NewValue(tftypes.String, s)
+}
+func numV(n int64) tftypes.Value {
+	return tftypes.NewValue(tftypes.Number, n)
+}
+
+func defaultFixture() fixtureCfg {
+	return fixtureCfg{
+		apiURL:   nullStr(),
+		apiToken: nullStr(),
+		retryMax: nullNum(),
+		timeoutS: nullNum(),
+	}
+}
+
+// callConfigure runs the provider's Schema then Configure end-to-end with
+// the given fixture. Returns the response so each test can inspect
+// diagnostics + ResourceData.
+func callConfigure(t *testing.T, fx fixtureCfg) *provider.ConfigureResponse {
+	t.Helper()
+	ctx := context.Background()
+	p := New()
+
+	schemaResp := &provider.SchemaResponse{}
+	p.Schema(ctx, provider.SchemaRequest{}, schemaResp)
+	if schemaResp.Diagnostics.HasError() {
+		t.Fatalf("Schema diagnostics: %v", schemaResp.Diagnostics)
+	}
+
+	objType, ok := schemaResp.Schema.Type().TerraformType(ctx).(tftypes.Object)
+	if !ok {
+		t.Fatalf("schema TerraformType is not tftypes.Object: %T", schemaResp.Schema.Type().TerraformType(ctx))
+	}
+
+	raw := tftypes.NewValue(objType, map[string]tftypes.Value{
+		"api_url":   fx.apiURL,
+		"api_token": fx.apiToken,
+		"retry_max": fx.retryMax,
+		"timeout_s": fx.timeoutS,
+	})
+
+	req := provider.ConfigureRequest{
+		Config: tfsdk.Config{Schema: schemaResp.Schema, Raw: raw},
+	}
+	resp := &provider.ConfigureResponse{}
+	p.Configure(ctx, req, resp)
+	return resp
+}
+
+// clearEnv neutralizes VNETIQ_* env vars so an ambient CI/dev env can't
+// flip a "no env" assertion. t.Setenv("","") restores at test end via
+// the testing harness; we use it everywhere in this file.
+func clearEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv(envAPIURL, "")
+	t.Setenv(envAPIToken, "")
+}
+
+// ---------- happy paths ----------
+
+func TestConfigure_HCLOnly(t *testing.T) {
+	clearEnv(t)
+	resp := callConfigure(t, fixtureCfg{
+		apiURL:   strV("https://example.com"),
+		apiToken: strV("vniq_test_xxx"),
+		retryMax: nullNum(),
+		timeoutS: nullNum(),
+	})
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
+	}
+	c, ok := resp.ResourceData.(*client.Client)
+	if !ok || c == nil {
+		t.Fatalf("ResourceData: got %T (%v); want non-nil *client.Client", resp.ResourceData, resp.ResourceData)
+	}
+	// DataSourceData must mirror ResourceData (same client) so future
+	// data sources don't fan out a second connection pool.
+	if resp.DataSourceData != resp.ResourceData {
+		t.Fatal("DataSourceData != ResourceData (must be same *client.Client)")
+	}
+	if got := c.BaseURL(); got != "https://example.com" {
+		t.Fatalf("BaseURL: got %q, want %q", got, "https://example.com")
+	}
+}
+
+func TestConfigure_EnvFallback_TokenOnly(t *testing.T) {
+	clearEnv(t)
+	t.Setenv(envAPIToken, "vniq_env_xxx")
+	resp := callConfigure(t, defaultFixture())
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
+	}
+	c, ok := resp.ResourceData.(*client.Client)
+	if !ok || c == nil {
+		t.Fatalf("ResourceData: got %T; want non-nil *client.Client", resp.ResourceData)
+	}
+	// No api_url anywhere → default applies.
+	if got := c.BaseURL(); got != client.DefaultBaseURL {
+		t.Fatalf("BaseURL: got %q, want default %q", got, client.DefaultBaseURL)
+	}
+}
+
+func TestConfigure_EnvFallback_URLOnly(t *testing.T) {
+	clearEnv(t)
+	t.Setenv(envAPIURL, "https://envurl.example.com")
+	fx := defaultFixture()
+	fx.apiToken = strV("vniq_hcl_xxx")
+	resp := callConfigure(t, fx)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
+	}
+	c, ok := resp.ResourceData.(*client.Client)
+	if !ok || c == nil {
+		t.Fatalf("ResourceData: got %T; want non-nil *client.Client", resp.ResourceData)
+	}
+	if got := c.BaseURL(); got != "https://envurl.example.com" {
+		t.Fatalf("BaseURL: got %q, want env value", got)
+	}
+}
+
+// TestConfigure_HCLOverridesEnv — HCL token must win over env. We assert
+// via the actual wire path: an httptest server captures the
+// Authorization header from a real Allocate call. Don't expose the
+// token via a getter; let the wire prove it.
+func TestConfigure_HCLOverridesEnv(t *testing.T) {
+	clearEnv(t)
+	var gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		// Drain body to keep the connection clean; response shape
+		// doesn't matter — we only need the header capture.
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	t.Setenv(envAPIToken, "vniq_env_loses")
+
+	resp := callConfigure(t, fixtureCfg{
+		apiURL:   strV(srv.URL),
+		apiToken: strV("vniq_hcl_wins"),
+		retryMax: nullNum(),
+		timeoutS: nullNum(),
+	})
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
+	}
+	c := resp.ResourceData.(*client.Client)
+	// ReleaseAllocation: small footprint, no request-body shape required
+	// from the server's perspective. We just need the Authorization
+	// header to land on the wire.
+	_ = c.ReleaseAllocation(context.Background(), "00000000-0000-0000-0000-000000000000", "00000000-0000-0000-0000-000000000000", false)
+	want := "Bearer vniq_hcl_wins"
+	if gotAuth != want {
+		t.Fatalf("Authorization: got %q, want %q (HCL must win over env)", gotAuth, want)
+	}
+}
+
+// ---------- negative paths ----------
+
+func TestConfigure_MissingToken_NoEnv_NoHCL(t *testing.T) {
+	clearEnv(t)
+	resp := callConfigure(t, defaultFixture())
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected diagnostics error for missing token; got none")
+	}
+	if resp.ResourceData != nil {
+		t.Fatalf("ResourceData: got %v; want nil on error", resp.ResourceData)
+	}
+	errs := resp.Diagnostics.Errors()
+	if n := len(errs); n != 1 {
+		t.Fatalf("error diagnostics: got %d, want 1 (%v)", n, errs)
+	}
+	if !strings.Contains(errs[0].Summary(), "Missing API token") {
+		t.Fatalf("error summary: got %q, want substring 'Missing API token'", errs[0].Summary())
+	}
+}
+
+func TestConfigure_InvalidTokenPrefix(t *testing.T) {
+	clearEnv(t)
+	fx := defaultFixture()
+	fx.apiToken = strV("not-vniq-prefix")
+	resp := callConfigure(t, fx)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected diagnostics error for invalid token prefix; got none")
+	}
+	if resp.ResourceData != nil {
+		t.Fatalf("ResourceData: got %v; want nil on error", resp.ResourceData)
+	}
+	errs := resp.Diagnostics.Errors()
+	if n := len(errs); n != 1 {
+		t.Fatalf("error diagnostics: got %d, want 1 (%v)", n, errs)
+	}
+	if !strings.Contains(errs[0].Summary(), "Invalid API token format") {
+		t.Fatalf("error summary: got %q, want substring 'Invalid API token format'", errs[0].Summary())
+	}
+}
+
+func TestConfigure_InvalidURL(t *testing.T) {
+	clearEnv(t)
+	resp := callConfigure(t, fixtureCfg{
+		apiURL:   strV("not a url"),
+		apiToken: strV("vniq_test_xxx"),
+		retryMax: nullNum(),
+		timeoutS: nullNum(),
+	})
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected diagnostics error for invalid URL; got none")
+	}
+	if resp.ResourceData != nil {
+		t.Fatalf("ResourceData: got %v; want nil on error", resp.ResourceData)
+	}
+	errs := resp.Diagnostics.Errors()
+	if n := len(errs); n != 1 {
+		t.Fatalf("error diagnostics: got %d, want 1 (%v)", n, errs)
+	}
+	if !strings.Contains(errs[0].Summary(), "Failed to construct VNet IQ API client") {
+		t.Fatalf("error summary: got %q, want client.New failure", errs[0].Summary())
+	}
+}
+
+// ---------- retry_max / timeout_s defaults + overrides ----------
+
+func TestConfigure_RetryMax_Default(t *testing.T) {
+	clearEnv(t)
+	fx := defaultFixture()
+	fx.apiToken = strV("vniq_test_xxx")
+	resp := callConfigure(t, fx)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
+	}
+	c := resp.ResourceData.(*client.Client)
+	if got, want := c.RetryMax(), client.DefaultRetryMax; got != want {
+		t.Fatalf("RetryMax: got %d, want default %d", got, want)
+	}
+}
+
+func TestConfigure_TimeoutS_Default(t *testing.T) {
+	clearEnv(t)
+	fx := defaultFixture()
+	fx.apiToken = strV("vniq_test_xxx")
+	resp := callConfigure(t, fx)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
+	}
+	c := resp.ResourceData.(*client.Client)
+	want := time.Duration(client.DefaultTimeoutSec) * time.Second
+	if got := c.Timeout(); got != want {
+		t.Fatalf("Timeout: got %v, want default %v", got, want)
+	}
+}
+
+func TestConfigure_RetryMax_HCLOverride(t *testing.T) {
+	clearEnv(t)
+	resp := callConfigure(t, fixtureCfg{
+		apiURL:   nullStr(),
+		apiToken: strV("vniq_test_xxx"),
+		retryMax: numV(10),
+		timeoutS: nullNum(),
+	})
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
+	}
+	c := resp.ResourceData.(*client.Client)
+	if got := c.RetryMax(); got != 10 {
+		t.Fatalf("RetryMax: got %d, want 10", got)
+	}
+}
+
+func TestConfigure_TimeoutS_HCLOverride(t *testing.T) {
+	clearEnv(t)
+	resp := callConfigure(t, fixtureCfg{
+		apiURL:   nullStr(),
+		apiToken: strV("vniq_test_xxx"),
+		retryMax: nullNum(),
+		timeoutS: numV(7),
+	})
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("unexpected diagnostics: %v", resp.Diagnostics)
+	}
+	c := resp.ResourceData.(*client.Client)
+	if got, want := c.Timeout(), 7*time.Second; got != want {
+		t.Fatalf("Timeout: got %v, want %v", got, want)
+	}
+}

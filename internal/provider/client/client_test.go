@@ -3,7 +3,6 @@ package client
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -378,6 +377,3 @@ func TestClient_Do_UnauthorizedBareBodyMapsToSentinel(t *testing.T) {
 
 // Compile-time guard: APIError implements error.
 var _ error = (*APIError)(nil)
-
-// Compile-time guard: format helper exists so we never regress on string formatting.
-var _ = fmt.Sprintf

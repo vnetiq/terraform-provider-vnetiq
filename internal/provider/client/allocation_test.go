@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 )
 
@@ -349,13 +348,6 @@ func TestReleaseAllocation_ForwardsForceQuery(t *testing.T) {
 			}
 			if gotForce != tc.wantQuery {
 				t.Fatalf("force query: got %q, want %q", gotForce, tc.wantQuery)
-			}
-			if tc.force {
-				// Sanity: when force=true, the raw query should literally
-				// include the param.
-				// (We can't see the URL from this side, but gotForce==tc.wantQuery
-				// is the meaningful assertion.)
-				_ = strings.TrimSpace
 			}
 		})
 	}

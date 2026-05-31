@@ -120,7 +120,10 @@ func New(cfg Config) (*Client, error) {
 	}
 	ua := cfg.UserAgent
 	if ua == "" {
-		ua = fmt.Sprintf(userAgentTemplate, providerVersion, runtime.Version(), runtime.GOOS)
+		// runtime.Version() already prefixes "go" (e.g. "go1.25.0"); strip
+		// it so the template's literal "go " doesn't render "go go1.25.0".
+		goVer := strings.TrimPrefix(runtime.Version(), "go")
+		ua = fmt.Sprintf(userAgentTemplate, providerVersion, goVer, runtime.GOOS)
 	}
 
 	return &Client{

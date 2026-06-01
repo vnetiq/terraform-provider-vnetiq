@@ -3,7 +3,7 @@
 Terraform provider for the VNet IQ public allocation API. Atomically allocates
 non-overlapping child CIDRs from a parent reservation at `terraform apply`.
 
-> Status: v0.x development. Published to the [Terraform Registry](https://registry.terraform.io/) as `vnetiq/vnetiq`.
+> Status: v0.x development. Registry source address (post-publish): `vnetiq/vnetiq`. Initial publication to the [Terraform Registry](https://registry.terraform.io/) follows the v0.1.0 recut after this namespace migration lands; until then, install from GitHub Releases (see [Manual install](#manual-install-from-github-releases) below).
 
 ## Usage
 
@@ -59,7 +59,7 @@ Before the first release:
 2. Add GitHub repository secrets at `Settings → Secrets and variables → Actions`:
    - `GPG_PRIVATE_KEY` — full ASCII-armored contents of `release-key.asc`
    - `PASSPHRASE` — the passphrase you set when generating the key
-3. (Optional, for future Registry publish) Export the public key and commit as `docs/release-key.gpg`; upload to the Terraform Registry's signing key registry.
+3. For Terraform Registry publish: export the GPG public key with `gpg --armor --export <KEY-ID> > release-key.asc` and paste the full ASCII-armored block (including the `-----BEGIN PGP PUBLIC KEY BLOCK-----` / `-----END PGP PUBLIC KEY BLOCK-----` lines) into the Registry's Signing Keys form at `registry.terraform.io` → User Settings → Signing Keys → New GPG Key. The Registry uses the public key to verify the detached signature on `SHA256SUMS.sig` for every release.
 
 To cut a release:
 

@@ -24,10 +24,6 @@ const (
 	// userAgentTemplate is filled with (providerVersion, goVersion, GOOS).
 	userAgentTemplate = "terraform-provider-vnetiq/%s (go %s; %s)"
 
-	// providerVersion is set by the build via -ldflags in PR-G; until
-	// then we ship the "dev" placeholder so the UA is always non-empty.
-	providerVersion = "dev"
-
 	// defaultBaseDelay is the first backoff step. Tests override this
 	// via the unexported baseDelay field on Client to keep the suite
 	// inside its <2s budget.
@@ -40,6 +36,15 @@ const (
 	// maxRetryAfter field so the cap-clamp case stays fast.
 	defaultMaxRetryAfter = 30 * time.Second
 )
+
+// providerVersion is the User-Agent version segment. Declared as a var
+// (not const) so GoReleaser can override it at link time via:
+//
+//	-X github.com/sivakumar-stark/terraform-provider-vnetiq/internal/provider/client.providerVersion={{.Version}}
+//
+// Defaults to "dev" so the UA is always non-empty when the binary is
+// built without ldflags (go run / go test / local dev).
+var providerVersion = "dev"
 
 // Config is the public surface for constructing a Client. Empty values
 // fall back to package defaults; APIToken is mandatory.

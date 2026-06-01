@@ -184,5 +184,9 @@ func (p *vnetiqProvider) Configure(ctx context.Context, req provider.ConfigureRe
 	resp.DataSourceData = c
 }
 
-func (p *vnetiqProvider) Resources(_ context.Context) []func() resource.Resource       { return nil }
+func (p *vnetiqProvider) Resources(_ context.Context) []func() resource.Resource {
+	return []func() resource.Resource{
+		NewAllocationResource,
+	}
+}
 func (p *vnetiqProvider) DataSources(_ context.Context) []func() datasource.DataSource { return nil }

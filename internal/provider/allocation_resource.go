@@ -49,7 +49,7 @@ import (
 	schemavalidator "github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
-	"github.com/sivakumar-stark/terraform-provider-vnetiq/internal/provider/client"
+	"github.com/vnetiq/terraform-provider-vnetiq/internal/provider/client"
 )
 
 // allocationResource is the Resource implementation. The configured

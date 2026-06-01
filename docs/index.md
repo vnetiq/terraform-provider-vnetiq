@@ -15,7 +15,7 @@ Terraform provider for the VNet IQ public allocation API. Atomically allocates n
 terraform {
   required_providers {
     vnetiq = {
-      source = "sivakumar-stark/vnetiq"
+      source = "vnetiq/vnetiq"
     }
   }
 }

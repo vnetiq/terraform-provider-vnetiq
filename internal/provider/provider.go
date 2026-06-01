@@ -25,7 +25,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 
-	"github.com/sivakumar-stark/terraform-provider-vnetiq/internal/provider/client"
+	"github.com/vnetiq/terraform-provider-vnetiq/internal/provider/client"
 )
 
 // Environment variable names used as fallbacks when the corresponding

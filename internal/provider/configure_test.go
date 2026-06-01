@@ -15,7 +15,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 
-	"github.com/sivakumar-stark/terraform-provider-vnetiq/internal/provider/client"
+	"github.com/vnetiq/terraform-provider-vnetiq/internal/provider/client"
 )
 
 // ---------- harness ----------

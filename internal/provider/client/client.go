@@ -40,7 +40,7 @@ const (
 // providerVersion is the User-Agent version segment. Declared as a var
 // (not const) so GoReleaser can override it at link time via:
 //
-//	-X github.com/sivakumar-stark/terraform-provider-vnetiq/internal/provider/client.providerVersion={{.Version}}
+//	-X github.com/vnetiq/terraform-provider-vnetiq/internal/provider/client.providerVersion={{.Version}}
 //
 // Defaults to "dev" so the UA is always non-empty when the binary is
 // built without ldflags (go run / go test / local dev).

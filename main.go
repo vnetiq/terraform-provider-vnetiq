@@ -6,7 +6,7 @@ import (
 	"log"
 
 	"github.com/hashicorp/terraform-plugin-framework/providerserver"
-	"github.com/sivakumar-stark/terraform-provider-vnetiq/internal/provider"
+	"github.com/vnetiq/terraform-provider-vnetiq/internal/provider"
 )
 
 func main() {
@@ -15,7 +15,7 @@ func main() {
 	flag.Parse()
 
 	opts := providerserver.ServeOpts{
-		Address: "registry.terraform.io/sivakumar-stark/vnetiq",
+		Address: "registry.terraform.io/vnetiq/vnetiq",
 		Debug:   debug,
 	}
 	if err := providerserver.Serve(context.Background(), provider.New, opts); err != nil {

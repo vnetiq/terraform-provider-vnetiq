@@ -59,7 +59,7 @@ Before the first release:
 2. Add GitHub repository secrets at `Settings → Secrets and variables → Actions`:
    - `GPG_PRIVATE_KEY` — full ASCII-armored contents of `release-key.asc`
    - `PASSPHRASE` — the passphrase you set when generating the key
-3. For Terraform Registry publish: export the GPG public key with `gpg --armor --export <KEY-ID> > release-key.asc` and paste the full ASCII-armored block (including the `-----BEGIN PGP PUBLIC KEY BLOCK-----` / `-----END PGP PUBLIC KEY BLOCK-----` lines) into the Registry's Signing Keys form at `registry.terraform.io` → User Settings → Signing Keys → New GPG Key. The Registry uses the public key to verify the detached signature on `SHA256SUMS.sig` for every release.
+3. For Terraform Registry publish: export the GPG **public** key with `gpg --armor --export <KEY-ID> > release-key-public.asc` (note: `release-key-public.asc`, distinct from the private-key file `release-key.asc` in step 1 — DO NOT mix them up) and paste the full ASCII-armored block (including the `-----BEGIN PGP PUBLIC KEY BLOCK-----` / `-----END PGP PUBLIC KEY BLOCK-----` lines) into the Registry's Signing Keys form at `registry.terraform.io` → User Settings → Signing Keys → New GPG Key. The Registry uses the public key to verify the detached signature on `SHA256SUMS.sig` for every release.
 
 To cut a release:
 

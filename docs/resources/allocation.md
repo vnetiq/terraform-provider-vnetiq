@@ -19,12 +19,12 @@ Allocates a non-overlapping child CIDR from a reservation at `terraform apply`. 
 
 variable "vnetiq_organization_id" {
   type        = string
-  description = "VNet IQ organization UUID. Look up via the VNet IQ UI or `GET /v1/orgs` with a reservations:read-scoped token."
+  description = "VNet IQ organization UUID. Find it in the VNet IQ UI: the org ID appears in the URL when you select an organization (https://app.vnetiq.com/orgs/<this-uuid>/...). The /v1 public API does not expose an org-listing endpoint in v1."
 }
 
 variable "vnetiq_reservation_id" {
   type        = string
-  description = "Parent reservation UUID. Allocations carve a child CIDR from this block. Reservations are created in the VNet IQ UI under Settings → Reservations."
+  description = "Parent reservation UUID. Allocations carve a child CIDR from this block. Create or look up reservations in the VNet IQ UI under Settings → Reservations, or once the org ID is known, list them with `GET /v1/orgs/{org}/reservations` (requires the `reservations:read` scope)."
 }
 
 resource "vnetiq_allocation" "app_subnet" {

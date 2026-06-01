@@ -74,6 +74,41 @@ type allocationResource struct {
 // client.
 func NewAllocationResource() resource.Resource { return &allocationResource{} }
 
+// Compile-time assertion that *allocationResource satisfies the import
+// interface. ImportState below refuses imports per provider-plan.md §6,
+// but the interface must still be implemented so `terraform import` runs
+// reach our error message instead of the framework's generic "this
+// provider does not support import" diagnostic.
+var _ resource.ResourceWithImportState = (*allocationResource)(nil)
+
+// ImportState refuses imports per provider-plan.md §6.
+//
+// v0.1 does NOT support bringing an out-of-band allocation under
+// Terraform management. The provider persists a per-resource
+// Idempotency-Key in state (see idempotencyKeyModifier) that the /v1 API
+// does not expose: the API stores only a hash. An allocation imported
+// out-of-band would arrive with no key, and the provider has no
+// deterministic way to regenerate one — so subsequent operations (a
+// later destroy+create round-trip caused by a RequiresReplace input
+// change) would either replay a stale key (→ 409
+// idempotency_key_released) or generate a fresh one against an
+// allocation already bound to a different key (→ 409 conflict).
+//
+// The operator path to "bring an existing allocation under Terraform" is
+// to destroy it via the UI/API and re-create through Terraform with a
+// fresh vnetiq_allocation resource — that way the provider owns the
+// key from creation.
+//
+// Wire shape: the Summary mirrors the locked text in provider-plan.md
+// §6; the Detail repeats the three phrases the pinned test asserts on
+// (Idempotency-Key, destroy via UI/API, fresh vnetiq_allocation resource).
+func (r *allocationResource) ImportState(_ context.Context, _ resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	resp.Diagnostics.AddError(
+		"Import is not supported",
+		"`vnetiq_allocation` import is not supported in v1. The provider tracks an Idempotency-Key per resource that the API does not expose; importing an allocation that was created out-of-band would leave the provider unable to safely re-create it on key reuse. To bring an existing allocation under Terraform management, destroy it via the UI/API and re-create through Terraform with a fresh `vnetiq_allocation` resource.",
+	)
+}
+
 // Metadata sets the type name. Provider TypeName is "vnetiq" (per
 // provider.Metadata) so this resource ends up as "vnetiq_allocation".
 func (r *allocationResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {

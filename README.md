@@ -15,8 +15,8 @@ provider "vnetiq" {
 }
 
 resource "vnetiq_allocation" "app_subnet" {
-  organization_id = "bc6071dc-…"
-  reservation_id  = "8f2a3b…"
+  organization_id = var.vnetiq_organization_id
+  reservation_id  = var.vnetiq_reservation_id
   prefix_len      = 26
   label           = "app-tier"
 }

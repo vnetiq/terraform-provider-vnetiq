@@ -71,6 +71,16 @@ func (p *vnetiqProvider) Metadata(_ context.Context, _ provider.MetadataRequest,
 
 func (p *vnetiqProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp *provider.SchemaResponse) {
 	resp.Schema = schema.Schema{
+		Description: "Terraform provider for the VNet IQ public allocation API. " +
+			"Atomically allocates non-overlapping child CIDRs from a parent reservation at `terraform apply`, " +
+			"and releases them at `terraform destroy`. The full lifecycle (`Create` → `Read` → optional " +
+			"`Delete` with `allow_fulfilled_release`) targets the `/v1` API documented at " +
+			"https://github.com/sivakumar-stark/Vnet-IQ/blob/main/vnet-iq/docs/public-api/.",
+		MarkdownDescription: "Terraform provider for the VNet IQ public allocation API. " +
+			"Atomically allocates non-overlapping child CIDRs from a parent reservation at `terraform apply`, " +
+			"and releases them at `terraform destroy`. The full lifecycle (`Create` → `Read` → optional " +
+			"`Delete` with `allow_fulfilled_release`) targets the `/v1` API documented at " +
+			"https://github.com/sivakumar-stark/Vnet-IQ/blob/main/vnet-iq/docs/public-api/.",
 		Attributes: map[string]schema.Attribute{
 			"api_url": schema.StringAttribute{
 				Optional:    true,

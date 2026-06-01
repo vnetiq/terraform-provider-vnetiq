@@ -27,7 +27,7 @@ resource "vnetiq_allocation" "app_subnet" {
 Until the provider is published to the [Terraform Registry](https://registry.terraform.io/) (planned post-incorporation), install from GitHub Releases:
 
 1. Download the archive for your OS/arch from the [Releases page](https://github.com/sivakumar-stark/terraform-provider-vnetiq/releases).
-2. Extract the binary to your Terraform [plugin directory](https://developer.hashicorp.com/terraform/cli/config/config-file#implied-local-mirror-directories), e.g. `~/.terraform.d/plugins/sivakumar-stark.github.com/sivakumar-stark/vnetiq/0.1.0/<os>_<arch>/`.
+2. Extract the binary to your Terraform [plugin directory](https://developer.hashicorp.com/terraform/cli/config/config-file#implied-local-mirror-directories), e.g. `~/.terraform.d/plugins/registry.terraform.io/sivakumar-stark/vnetiq/0.1.0/<os>_<arch>/`. The hostname is `registry.terraform.io` because Terraform treats unqualified provider sources like `sivakumar-stark/vnetiq` as Registry-hosted; the local mirror layout uses that hostname even when the binary is hand-installed from GitHub Releases.
 3. Verify the SHA256SUMS file's GPG signature against the project's public key (see `docs/release-key.gpg` once published).
 
 ## Cutting a release (maintainer-only)

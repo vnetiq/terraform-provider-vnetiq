@@ -1609,3 +1609,75 @@ func TestAllocationResource_Delete_TokenOrgMismatch(t *testing.T) {
 	resp := callDelete(t, srv, deleteFixture(), false)
 	assertAttrErrorOnPath(t, resp.Diagnostics, path.Root("organization_id"))
 }
+
+// --- PR-F: ImportState refuses imports ---
+//
+// v0.1 does NOT support importing an existing allocation under Terraform
+// management because the provider persists a per-resource Idempotency-Key
+// the API doesn't expose, so an out-of-band-created allocation imported
+// into state would leave Terraform unable to safely re-create on key
+// reuse (the released-key sentinel would cause 409 idempotency_key_released).
+// See provider-plan.md §6.
+//
+// The tests below pin:
+//   - the resource satisfies resource.ResourceWithImportState (compile-time)
+//   - calling ImportState produces exactly one error with the documented
+//     Summary + Detail
+//
+// No HTTP fixture is needed because ImportState must error out before any
+// network work — the test constructs a bare *allocationResource{} with a
+// nil client.
+
+// TestAllocationResource_ImplementsResourceWithImportState is a
+// compile-time assertion written as a Test func for visibility: if
+// allocationResource ever stops implementing ImportState, this fails to
+// compile rather than failing at runtime when terraform import is run.
+// Mirrors the compile-time `var _` line at the top of allocation_resource.go.
+func TestAllocationResource_ImplementsResourceWithImportState(t *testing.T) {
+	var _ resource.ResourceWithImportState = (*allocationResource)(nil)
+}
+
+// TestAllocationResource_ImportState_ReturnsDocumentedError pins the
+// shape of the import-refusal diagnostic: exactly one error, the
+// documented Summary, and Detail that mentions the three key phrases
+// (Idempotency-Key, the destroy-via-UI remediation, and "fresh
+// vnetiq_allocation resource"). Any rewording of the Detail that drops
+// one of those phrases is almost certainly a regression — operators
+// reading `terraform import` failures need all three signals to know
+// what to do next.
+//
+// The request ID value is irrelevant (the implementation never reads it),
+// but we pass a realistic UUID so a future regression that DOES use the
+// ID can't hide behind an empty string.
+func TestAllocationResource_ImportState_ReturnsDocumentedError(t *testing.T) {
+	r := &allocationResource{} // client intentionally nil — ImportState errors before any client use
+	req := resource.ImportStateRequest{ID: resTestAllID}
+	resp := &resource.ImportStateResponse{}
+
+	r.ImportState(context.Background(), req, resp)
+
+	if !resp.Diagnostics.HasError() {
+		t.Fatalf("expected ImportState to error, got no diagnostics")
+	}
+	errs := resp.Diagnostics.Errors()
+	if len(errs) != 1 {
+		t.Fatalf("expected exactly 1 error diagnostic; got %d: %v", len(errs), errs)
+	}
+	d := errs[0]
+	if got, want := d.Summary(), "Import is not supported"; got != want {
+		t.Fatalf("Summary: got %q, want %q", got, want)
+	}
+	// Detail must reference the three key phrases the operator needs to
+	// understand WHY import is refused and WHAT to do instead. Each is
+	// load-bearing for the message's usefulness — see provider-plan.md §6
+	// for the locked wording.
+	for _, sub := range []string{
+		"Idempotency-Key",
+		"destroy it via the UI/API",
+		"fresh `vnetiq_allocation` resource",
+	} {
+		if !strings.Contains(d.Detail(), sub) {
+			t.Fatalf("Detail missing %q; got %q", sub, d.Detail())
+		}
+	}
+}

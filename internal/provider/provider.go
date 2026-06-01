@@ -44,10 +44,25 @@ type vnetiqProvider struct{}
 // attribute Optional — Terraform sends null when a block leaves it out,
 // and we resolve fall-backs explicitly in Configure.
 type vnetiqProviderModel struct {
-	APIURL   types.String `tfsdk:"api_url"`
-	APIToken types.String `tfsdk:"api_token"`
-	RetryMax types.Int64  `tfsdk:"retry_max"`
-	TimeoutS types.Int64  `tfsdk:"timeout_s"`
+	APIURL                types.String `tfsdk:"api_url"`
+	APIToken              types.String `tfsdk:"api_token"`
+	RetryMax              types.Int64  `tfsdk:"retry_max"`
+	TimeoutS              types.Int64  `tfsdk:"timeout_s"`
+	AllowFulfilledRelease types.Bool   `tfsdk:"allow_fulfilled_release"`
+}
+
+// providerData is the value the provider hands to every Resource /
+// DataSource via ConfigureResponse.{Resource,DataSource}Data. It bundles
+// the shared *client.Client with provider-level toggles that resources
+// need (currently only AllowFulfilledRelease — see PR-E).
+//
+// Pre-PR-E the provider exposed *client.Client directly; PR-E wrapped it
+// so vnetiq_allocation.Delete can decide whether to send `force=true` on
+// release. Adding more provider-level toggles (e.g. a future "dry-run"
+// flag) means adding a field here, not a new ProviderData type.
+type providerData struct {
+	Client                *client.Client
+	AllowFulfilledRelease bool
 }
 
 func (p *vnetiqProvider) Metadata(_ context.Context, _ provider.MetadataRequest, resp *provider.MetadataResponse) {
@@ -73,6 +88,10 @@ func (p *vnetiqProvider) Schema(_ context.Context, _ provider.SchemaRequest, res
 			"timeout_s": schema.Int64Attribute{
 				Optional:    true,
 				Description: "Per-request HTTP timeout in seconds. Defaults to 30. Must be >= 1 if explicitly set.",
+			},
+			"allow_fulfilled_release": schema.BoolAttribute{
+				Optional:    true,
+				Description: "Permits `terraform destroy` to release allocations whose status is `fulfilled` (live cloud resources still using the CIDR). Defaults to `false` — fulfilled allocations error out unless the operator has manually destroyed the upstream cloud resource. See PR-E docs.",
 			},
 		},
 	}
@@ -180,8 +199,21 @@ func (p *vnetiqProvider) Configure(ctx context.Context, req provider.ConfigureRe
 		return
 	}
 
-	resp.ResourceData = c
-	resp.DataSourceData = c
+	// allow_fulfilled_release: HCL value if non-null/known, else false.
+	// No env-var sourcing — founder declined to expose this via env to
+	// keep "force the release of a live-cloud-resource CIDR" an explicit
+	// provider-block decision per Terraform module.
+	allowFulfilledRelease := false
+	if !data.AllowFulfilledRelease.IsNull() && !data.AllowFulfilledRelease.IsUnknown() {
+		allowFulfilledRelease = data.AllowFulfilledRelease.ValueBool()
+	}
+
+	pd := &providerData{
+		Client:                c,
+		AllowFulfilledRelease: allowFulfilledRelease,
+	}
+	resp.ResourceData = pd
+	resp.DataSourceData = pd
 }
 
 func (p *vnetiqProvider) Resources(_ context.Context) []func() resource.Resource {

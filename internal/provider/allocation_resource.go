@@ -56,8 +56,17 @@ import (
 // *client.Client is stashed at Configure() time so each Create/Read uses
 // a shared client (the provider builds one in Configure and hands it to
 // every resource via ProviderData).
+//
+// allowFulfilledRelease is a provider-level toggle propagated through
+// providerData (PR-E). When true, Delete sends `force=true` on
+// DELETE /v1/orgs/{org}/allocations/{aid}, asking the API to release the
+// reservation even though VNet IQ has observed a live cloud resource
+// still using the CIDR. Defaults to false; see Delete() for the
+// fail-loud guidance shown when the flag is false and the API returns
+// 409 fulfilled_requires_manual.
 type allocationResource struct {
-	client *client.Client
+	client                *client.Client
+	allowFulfilledRelease bool
 }
 
 // NewAllocationResource is the constructor passed to provider.Resources().
@@ -225,24 +234,30 @@ func (r *allocationResource) Schema(_ context.Context, _ resource.SchemaRequest,
 	}
 }
 
-// Configure receives the shared *client.Client from the provider's
+// Configure receives the shared *providerData from the provider's
 // ConfigureResponse.ResourceData. The framework calls Configure once
 // per resource type at apply start; if the user mis-configured the
 // provider (ProviderData unset), we fail loud rather than panic later
 // on a nil pointer.
+//
+// PR-E note: pre-PR-E the provider exposed *client.Client directly.
+// PR-E wrapped it in *providerData so Delete can read the
+// allow_fulfilled_release toggle; this Configure now type-asserts the
+// wrapper and extracts both fields onto the resource instance.
 func (r *allocationResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
 	if req.ProviderData == nil {
 		return // provider not yet configured (e.g. validate phase); Create/Read will guard.
 	}
-	c, ok := req.ProviderData.(*client.Client)
+	pd, ok := req.ProviderData.(*providerData)
 	if !ok {
 		resp.Diagnostics.AddError(
 			"Unexpected provider data type",
-			fmt.Sprintf("vnetiq_allocation expected *client.Client, got %T. This is a provider bug.", req.ProviderData),
+			fmt.Sprintf("vnetiq_allocation expected *providerData, got %T. This is a provider bug.", req.ProviderData),
 		)
 		return
 	}
-	r.client = c
+	r.client = pd.Client
+	r.allowFulfilledRelease = pd.AllowFulfilledRelease
 }
 
 // Create allocates a fresh CIDR via POST .../allocations. Lifecycle:
@@ -356,25 +371,96 @@ func (r *allocationResource) Read(ctx context.Context, req resource.ReadRequest,
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
-// Update is required by the Resource interface but unreachable in PR-D:
-// every writable attribute carries RequiresReplace, so the framework
-// converts any change into destroy+create. We emit a clear diagnostic
-// if it's ever called — a sign the schema lost a RequiresReplace.
+// Update is required by the resource.Resource interface but is
+// unreachable in practice: every writable attribute on vnetiq_allocation
+// carries RequiresReplace, so the framework converts any change into
+// destroy+create. This defensive impl emits a clear diagnostic if the
+// path is ever reached — a sign the schema lost a RequiresReplace and
+// the test TestAllocationResource_Schema_AllWritableAttrsRequireReplace
+// should already be red.
 func (r *allocationResource) Update(_ context.Context, _ resource.UpdateRequest, resp *resource.UpdateResponse) {
 	resp.Diagnostics.AddError(
-		"vnetiq_allocation does not support in-place updates",
-		"All writable attributes on vnetiq_allocation are RequiresReplace; any change must trigger destroy+create. Reaching Update is a provider bug.",
+		"Update not supported",
+		"vnetiq_allocation has no in-place updates. Every input attribute uses RequiresReplace, so the framework should never call Update for this resource. If you see this error, it indicates a provider bug — please file an issue.",
 	)
 }
 
-// Delete is implemented in PR-E. PR-D returns an explicit not-yet error
-// so users who hit it on a dev build know what's happening rather than
-// silently leaking a server-side reservation.
-func (r *allocationResource) Delete(_ context.Context, _ resource.DeleteRequest, resp *resource.DeleteResponse) {
-	resp.Diagnostics.AddError(
-		"vnetiq_allocation delete not yet implemented",
-		"Delete (release) lands in PR-E. To work around for now, release the allocation via the API/UI and remove the resource from Terraform state with `terraform state rm`.",
-	)
+// Delete releases the allocation via DELETE
+// /v1/orgs/{org}/allocations/{aid}, threading `force=…` from the
+// provider-level allow_fulfilled_release toggle.
+//
+// Outcomes (per docs/public-api/design.md §6.4):
+//
+//   - 204 → success; the framework auto-clears state on Delete return
+//     (no need to call resp.State.RemoveResource).
+//   - 404 allocation_not_found → idempotent destroy; treat as already
+//     gone and let the framework clear state.
+//   - 409 fulfilled_requires_manual → branch on the force flag:
+//   - force=false → fail loud with two-option remediation guidance
+//     so the operator knows whether to destroy the upstream cloud
+//     resource or to opt into allow_fulfilled_release=true.
+//   - force=true  → the API still rejected force; surface the wire
+//     message verbatim. This corner case (e.g. policy guardrail at
+//     the API edge) shouldn't tell the user to set the flag they
+//     already set — that would be nonsense guidance.
+//   - 401 / 403 / etc. → reuse diagnoseAllocateError; same path policy
+//     as Create + Read (pathless Error for auth-class; AttributeError
+//     on organization_id for token_org_mismatch).
+func (r *allocationResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	if r.client == nil {
+		resp.Diagnostics.AddError(
+			"Provider not configured",
+			"The vnetiq provider was not configured before Delete. This is a provider bug.",
+		)
+		return
+	}
+
+	var state allocationResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	force := r.allowFulfilledRelease
+	err := r.client.ReleaseAllocation(ctx, state.OrganizationID.ValueString(), state.ID.ValueString(), force)
+	if err == nil {
+		// 204 success — framework auto-clears state on Delete return.
+		return
+	}
+
+	if errors.Is(err, client.ErrAllocationNotFound) {
+		// Idempotent destroy — already gone from the API side. State
+		// is auto-cleared by the framework on Delete return.
+		return
+	}
+	if errors.Is(err, client.ErrFulfilledRequiresManual) {
+		if !force {
+			resp.Diagnostics.AddError(
+				"Allocation is fulfilled and force-release is disabled",
+				"vnetiq_allocation \""+state.ID.ValueString()+"\" has status='fulfilled', meaning VNet IQ has observed a live cloud resource (subnet or network) using this CIDR. Releasing it now would leave VNet IQ's database out of sync with the cloud.\n\n"+
+					"To proceed, choose one of:\n"+
+					"  1. Destroy the upstream cloud resource first (the subnet/network using "+state.CIDR.ValueString()+"), then re-run `terraform destroy`. VNet IQ's next sync will mark the allocation released automatically.\n"+
+					"  2. Set `allow_fulfilled_release = true` on the `vnetiq` provider block and re-run `terraform destroy`. This forces the API to release the reservation even though a cloud resource may still be referencing the CIDR; use only if you have manually verified the upstream is gone or is about to be.",
+			)
+			return
+		}
+		// force=true but the API still rejected — surface the wire
+		// message verbatim rather than the canned "set the flag"
+		// guidance, which would be nonsense advice (the user already
+		// set it). This branch covers e.g. a server-side policy
+		// guardrail or a future API-edge refusal.
+		resp.Diagnostics.AddError(
+			"API rejected fulfilled allocation release despite force=true",
+			"vnetiq_allocation \""+state.ID.ValueString()+"\" is fulfilled and the VNet IQ API rejected the release even with allow_fulfilled_release=true. This typically indicates a server-side policy guardrail. Underlying error: "+err.Error()+".",
+		)
+		return
+	}
+
+	// All other typed sentinels — auth, scope, token_org_mismatch,
+	// catch-all — reuse Create/Read's mapper for consistent path
+	// policy (pathless Error for api_token-class failures;
+	// AttributeError on organization_id for token_org_mismatch).
+	diagnoseAllocateError(&resp.Diagnostics, err)
 }
 
 // populateFromAPI copies COMPUTED fields from the API response into the

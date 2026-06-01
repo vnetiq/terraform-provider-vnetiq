@@ -1259,3 +1259,353 @@ func TestAllocationResource_Schema_MetadataElementType(t *testing.T) {
 		t.Fatalf("metadata element type: %v, want types.StringType", ma.ElementType)
 	}
 }
+
+// --- PR-E: Configure / Delete / Update ---
+//
+// Harness shape: this file's hand-rolled tfsdk wiring calls r.Delete /
+// r.Update / r.Configure directly with no framework in the loop.
+// Important consequence: the framework's auto-clear-on-success behaviour
+// for Delete does NOT run here. Per resource.Resource docs (interface
+// comment in terraform-plugin-framework@v1.19.0/resource/resource.go):
+// "If execution completes without error, the framework will automatically
+// call DeleteResponse.State.RemoveResource()". The PR-E spec intentionally
+// relies on that auto-clear and does NOT call RemoveResource itself.
+//
+// In this harness, "state cleared" is therefore asserted as
+// !resp.Diagnostics.HasError() — the no-error return that the framework
+// would convert into a RemoveResource call in production. "State NOT
+// cleared" is asserted as HasError() — the operation failed and
+// Terraform keeps the state row. Asserting resp.State.Raw.IsNull()
+// directly would be wrong because nothing in this code path null-sets it.
+
+// callDelete runs Delete end-to-end. fx pre-populates state, srv stands
+// in for the API, allowFulfilled wires the provider toggle onto the
+// resource (mirrors what provider.Configure would resolve from HCL).
+func callDelete(t *testing.T, srv *httptest.Server, fx allocationFixtureValues, allowFulfilled bool) *resource.DeleteResponse {
+	t.Helper()
+	r := configuredResource(t, srv)
+	r.allowFulfilledRelease = allowFulfilled
+	schema, raw := buildAllocationObject(t, fx)
+	req := resource.DeleteRequest{
+		State: tfsdk.State{Schema: schema, Raw: raw},
+	}
+	resp := &resource.DeleteResponse{
+		State: tfsdk.State{Schema: schema, Raw: raw},
+	}
+	r.Delete(context.Background(), req, resp)
+	return resp
+}
+
+// deleteFixture returns a State suitable for Delete: all plan-set ids
+// + the computed id/cidr/created_at present (Delete reads id + cidr +
+// organization_id from state and never reads the rest). Mirrors a
+// post-Create state row.
+func deleteFixture() allocationFixtureValues {
+	return readFixture()
+}
+
+// TestAllocationResource_Schema_AllWritableAttrsRequireReplace — explicit
+// guard that the "Update unreachable" defensive impl is the right choice:
+// every Required / Optional attribute MUST carry at least one
+// RequiresReplace plan modifier so the framework routes any change
+// through destroy+create. If anyone removes a RequiresReplace by accident
+// the defensive Update impl in allocation_resource.go would suddenly
+// fire on real plans — this test exists to red-flag that before it
+// ships.
+func TestAllocationResource_Schema_AllWritableAttrsRequireReplace(t *testing.T) {
+	s := loadResourceSchema(t)
+	cases := []struct {
+		name string
+		kind string // "string", "int64", "map"
+	}{
+		{"organization_id", "string"},
+		{"reservation_id", "string"},
+		{"prefix_len", "int64"},
+		{"label", "string"},
+		{"metadata", "map"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			a, ok := s.Attributes[tc.name]
+			if !ok {
+				t.Fatalf("%s: missing from schema", tc.name)
+			}
+			switch tc.kind {
+			case "string":
+				sa, ok := a.(rschema.StringAttribute)
+				if !ok {
+					t.Fatalf("%s: got %T, want StringAttribute", tc.name, a)
+				}
+				if !hasStringRequiresReplace(sa.PlanModifiers) {
+					t.Fatalf("%s: no RequiresReplace plan modifier; Update would no longer be unreachable", tc.name)
+				}
+			case "int64":
+				ia, ok := a.(rschema.Int64Attribute)
+				if !ok {
+					t.Fatalf("%s: got %T, want Int64Attribute", tc.name, a)
+				}
+				if !hasInt64RequiresReplace(ia.PlanModifiers) {
+					t.Fatalf("%s: no RequiresReplace plan modifier; Update would no longer be unreachable", tc.name)
+				}
+			case "map":
+				ma, ok := a.(rschema.MapAttribute)
+				if !ok {
+					t.Fatalf("%s: got %T, want MapAttribute", tc.name, a)
+				}
+				if !hasMapRequiresReplace(ma.PlanModifiers) {
+					t.Fatalf("%s: no RequiresReplace plan modifier; Update would no longer be unreachable", tc.name)
+				}
+			}
+		})
+	}
+}
+
+// TestAllocationResource_Configure_PropagatesProviderData — the actual
+// new wiring PR-E adds: the resource's Configure must type-assert
+// *providerData (NOT *client.Client) and extract both the client and
+// the AllowFulfilledRelease flag onto the resource instance.
+func TestAllocationResource_Configure_PropagatesProviderData(t *testing.T) {
+	c, err := client.New(client.Config{
+		BaseURL:  "https://example.test",
+		APIToken: "vniq_test_xxx",
+		RetryMax: 5,
+	})
+	if err != nil {
+		t.Fatalf("client.New: %v", err)
+	}
+	pd := &providerData{Client: c, AllowFulfilledRelease: true}
+
+	r := NewAllocationResource().(*allocationResource)
+	req := resource.ConfigureRequest{ProviderData: pd}
+	resp := &resource.ConfigureResponse{}
+	r.Configure(context.Background(), req, resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Configure diagnostics: %v", resp.Diagnostics)
+	}
+	if r.client != c {
+		t.Fatalf("resource.client: got %p, want %p", r.client, c)
+	}
+	if !r.allowFulfilledRelease {
+		t.Fatal("resource.allowFulfilledRelease: false; want true (propagated from providerData)")
+	}
+}
+
+// TestAllocationResource_Configure_RejectsLegacyClientPointer — if a
+// future refactor accidentally hands the resource the bare
+// *client.Client (the pre-PR-E shape), Configure must fail loud, NOT
+// silently degrade. The "Unexpected provider data type" error names
+// *providerData so the diagnostic is actionable.
+func TestAllocationResource_Configure_RejectsLegacyClientPointer(t *testing.T) {
+	c, err := client.New(client.Config{
+		BaseURL:  "https://example.test",
+		APIToken: "vniq_test_xxx",
+		RetryMax: 5,
+	})
+	if err != nil {
+		t.Fatalf("client.New: %v", err)
+	}
+	r := NewAllocationResource().(*allocationResource)
+	req := resource.ConfigureRequest{ProviderData: c} // bare client, pre-PR-E shape
+	resp := &resource.ConfigureResponse{}
+	r.Configure(context.Background(), req, resp)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected error diagnostic; got none (Configure silently accepted pre-PR-E shape)")
+	}
+	if len(resp.Diagnostics.Errors()) != 1 {
+		t.Fatalf("error diagnostics: got %d, want 1", len(resp.Diagnostics.Errors()))
+	}
+	if d := resp.Diagnostics.Errors()[0]; !strings.Contains(d.Detail(), "*providerData") {
+		t.Fatalf("error Detail does not name *providerData: %q", d.Detail())
+	}
+}
+
+// TestAllocationResource_Update_AlwaysErrors — defensive Update impl
+// emits a clear, single error diagnostic. No state mutation. Resp.State
+// is left untouched (no Set call) — the framework keeps prior state on
+// Update-with-error, which is correct for an unreachable path.
+func TestAllocationResource_Update_AlwaysErrors(t *testing.T) {
+	r := NewAllocationResource().(*allocationResource)
+	resp := &resource.UpdateResponse{}
+	r.Update(context.Background(), resource.UpdateRequest{}, resp)
+	errs := resp.Diagnostics.Errors()
+	if len(errs) != 1 {
+		t.Fatalf("error diagnostics: got %d, want 1: %v", len(errs), errs)
+	}
+	if got := errs[0].Summary(); got != "Update not supported" {
+		t.Fatalf("summary: got %q, want %q", got, "Update not supported")
+	}
+}
+
+// --- Delete: force-flag wire shape ---
+
+// TestAllocationResource_Delete_NoForceByDefault — when
+// allowFulfilledRelease is false (the default), the DELETE URL carries
+// no force query param. The /v1 client only adds `?force=true` when the
+// Go bool is true (see client/allocation.go ReleaseAllocation), so the
+// absence of the key is the wire-level pin.
+func TestAllocationResource_Delete_NoForceByDefault(t *testing.T) {
+	var gotForce string
+	var gotForceSet bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotForce = r.URL.Query().Get("force")
+		_, gotForceSet = r.URL.Query()["force"]
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	resp := callDelete(t, srv, deleteFixture(), false)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Delete diagnostics: %v", resp.Diagnostics)
+	}
+	if gotForceSet {
+		t.Fatalf("force query param present (=%q); want absent when allowFulfilledRelease=false", gotForce)
+	}
+}
+
+// TestAllocationResource_Delete_ForceWhenFlagTrue — flag=true → wire
+// query carries force=true. Counterpart of NoForceByDefault.
+func TestAllocationResource_Delete_ForceWhenFlagTrue(t *testing.T) {
+	var gotForce string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotForce = r.URL.Query().Get("force")
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	resp := callDelete(t, srv, deleteFixture(), true)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Delete diagnostics: %v", resp.Diagnostics)
+	}
+	if gotForce != "true" {
+		t.Fatalf("force query param: got %q, want %q (allowFulfilledRelease=true)", gotForce, "true")
+	}
+}
+
+// --- Delete: outcome matrix ---
+
+// TestAllocationResource_Delete_204Success — happy path. No
+// diagnostics; harness-level "state cleared" = no-error return (see
+// header comment).
+func TestAllocationResource_Delete_204Success(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	resp := callDelete(t, srv, deleteFixture(), false)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Delete diagnostics: %v", resp.Diagnostics)
+	}
+}
+
+// TestAllocationResource_Delete_404Idempotent — 404 allocation_not_found
+// → no error, treated as already-released. In production the framework
+// would auto-clear state on the no-error return (idempotent destroy).
+func TestAllocationResource_Delete_404Idempotent(t *testing.T) {
+	srv := errorFixture(http.StatusNotFound, "allocation_not_found", "allocation not found", "")
+	defer srv.Close()
+
+	resp := callDelete(t, srv, deleteFixture(), false)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("Delete diagnostics (404 must be idempotent): %v", resp.Diagnostics)
+	}
+}
+
+// TestAllocationResource_Delete_FulfilledRequiresManual_FlagFalse — the
+// canonical "live cloud resource still uses this CIDR" guardrail. Flag
+// is false; diagnostic carries the canned two-option remediation that
+// references the allocation ID + CIDR.
+func TestAllocationResource_Delete_FulfilledRequiresManual_FlagFalse(t *testing.T) {
+	srv := errorFixture(http.StatusConflict, "fulfilled_requires_manual", "allocation is fulfilled", "")
+	defer srv.Close()
+
+	resp := callDelete(t, srv, deleteFixture(), false)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected error diagnostic; got none")
+	}
+	errs := resp.Diagnostics.Errors()
+	if len(errs) != 1 {
+		t.Fatalf("error count: got %d, want 1: %v", len(errs), errs)
+	}
+	d := errs[0]
+	if _, isAttr := d.(diag.DiagnosticWithPath); isAttr {
+		t.Fatalf("expected pathless Error, got AttributeError; api_token isn't on the resource. summary=%q", d.Summary())
+	}
+	if got, want := d.Summary(), "Allocation is fulfilled and force-release is disabled"; got != want {
+		t.Fatalf("summary: got %q, want %q", got, want)
+	}
+	// Both numbered remediation options + the allocation id + cidr must
+	// appear so the operator can act without round-tripping to docs.
+	for _, sub := range []string{
+		resTestAllID,
+		"10.0.0.0/26",
+		"1. Destroy the upstream cloud resource",
+		"2. Set `allow_fulfilled_release = true`",
+	} {
+		if !strings.Contains(d.Detail(), sub) {
+			t.Fatalf("detail missing %q: %q", sub, d.Detail())
+		}
+	}
+}
+
+// TestAllocationResource_Delete_FulfilledRequiresManual_FlagTrue_StillFails
+// — corner case the spec calls out: the user already set
+// allow_fulfilled_release=true but the API still returned 409 (e.g.
+// server-side policy guardrail). The canned "set the flag" guidance
+// would be nonsense advice here; the diagnostic must surface the wire
+// message verbatim and a distinct summary so the operator knows their
+// flag landed but the server still refused.
+func TestAllocationResource_Delete_FulfilledRequiresManual_FlagTrue_StillFails(t *testing.T) {
+	srv := errorFixture(http.StatusConflict, "fulfilled_requires_manual", "policy guardrail rejected force", "")
+	defer srv.Close()
+
+	resp := callDelete(t, srv, deleteFixture(), true)
+	if !resp.Diagnostics.HasError() {
+		t.Fatal("expected error diagnostic; got none")
+	}
+	errs := resp.Diagnostics.Errors()
+	if len(errs) != 1 {
+		t.Fatalf("error count: got %d, want 1: %v", len(errs), errs)
+	}
+	d := errs[0]
+	if _, isAttr := d.(diag.DiagnosticWithPath); isAttr {
+		t.Fatalf("expected pathless Error, got AttributeError. summary=%q", d.Summary())
+	}
+	if got := d.Summary(); got == "Allocation is fulfilled and force-release is disabled" {
+		t.Fatalf("summary %q is the flag-false canned guidance; flag-true path must NOT tell the user to set the flag they already set", got)
+	}
+	// The wire-side code + message must appear so the operator can
+	// triage. ErrFulfilledRequiresManual.Error() formats as
+	// "vnetiq: 409 fulfilled_requires_manual: policy guardrail rejected force".
+	for _, sub := range []string{
+		"fulfilled_requires_manual",
+		"policy guardrail rejected force",
+	} {
+		if !strings.Contains(d.Detail(), sub) {
+			t.Fatalf("detail missing %q (wire message): %q", sub, d.Detail())
+		}
+	}
+}
+
+// TestAllocationResource_Delete_Unauthorized — 401 → pathless Error
+// (api_token isn't a resource attribute; reuses Create/Read's
+// diagnoseAllocateError policy).
+func TestAllocationResource_Delete_Unauthorized(t *testing.T) {
+	srv := errorFixture(http.StatusUnauthorized, "unauthenticated", "bad token", "")
+	defer srv.Close()
+
+	resp := callDelete(t, srv, deleteFixture(), false)
+	assertSingleErrorNoPath(t, resp.Diagnostics, "Authentication failed", "VNETIQ_API_TOKEN")
+}
+
+// TestAllocationResource_Delete_TokenOrgMismatch — 403
+// token_org_mismatch → AttributeError on organization_id (matches
+// Create/Read; organization_id IS a resource attribute).
+func TestAllocationResource_Delete_TokenOrgMismatch(t *testing.T) {
+	srv := errorFixture(http.StatusForbidden, "token_org_mismatch", "org mismatch", "")
+	defer srv.Close()
+
+	resp := callDelete(t, srv, deleteFixture(), false)
+	assertAttrErrorOnPath(t, resp.Diagnostics, path.Root("organization_id"))
+}

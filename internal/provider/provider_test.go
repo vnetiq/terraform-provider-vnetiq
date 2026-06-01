@@ -132,12 +132,38 @@ func TestProvider_Schema_HasTimeoutS(t *testing.T) {
 	}
 }
 
+// TestProvider_Schema_HasAllowFulfilledRelease — allow_fulfilled_release
+// exists (PR-E), optional, Bool, not Sensitive.
+func TestProvider_Schema_HasAllowFulfilledRelease(t *testing.T) {
+	s := loadSchema(t)
+	attr, ok := s.Attributes["allow_fulfilled_release"]
+	if !ok {
+		t.Fatal("allow_fulfilled_release attribute missing")
+	}
+	ba, ok := attr.(pschema.BoolAttribute)
+	if !ok {
+		t.Fatalf("allow_fulfilled_release: got %T, want pschema.BoolAttribute", attr)
+	}
+	if ba.Required {
+		t.Fatal("allow_fulfilled_release: Required=true; want false")
+	}
+	if !ba.Optional {
+		t.Fatal("allow_fulfilled_release: Optional=false; want true")
+	}
+	if ba.Sensitive {
+		t.Fatal("allow_fulfilled_release: Sensitive=true; want false")
+	}
+	if ba.Description == "" {
+		t.Fatal("allow_fulfilled_release: empty Description")
+	}
+}
+
 // TestProvider_Schema_NoUnexpectedAttributes — the attribute set is exactly
-// the four named; any new addition must update this test deliberately so a
+// the five named; any new addition must update this test deliberately so a
 // stray attribute (e.g. accidental org-id leak) is caught.
 func TestProvider_Schema_NoUnexpectedAttributes(t *testing.T) {
 	s := loadSchema(t)
-	want := []string{"api_url", "api_token", "retry_max", "timeout_s"}
+	want := []string{"api_url", "api_token", "retry_max", "timeout_s", "allow_fulfilled_release"}
 	got := make([]string, 0, len(s.Attributes))
 	for k := range s.Attributes {
 		got = append(got, k)

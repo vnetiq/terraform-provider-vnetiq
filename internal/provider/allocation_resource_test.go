@@ -492,7 +492,9 @@ func TestAllocationResource_Create_201Success(t *testing.T) {
 
 // TestAllocationResource_Schema_IdempotencyKey_Computed — pin the hidden
 // Computed attribute shape: Computed=true; Required=false; Optional=false;
-// Sensitive=false; UseStateForUnknown plan modifier present.
+// Sensitive=false; idempotencyKeyModifier plan modifier present (the
+// replace-aware variant of UseStateForUnknown — see commit fix: PR-D
+// Codex P1).
 func TestAllocationResource_Schema_IdempotencyKey_Computed(t *testing.T) {
 	s := loadResourceSchema(t)
 	a, ok := s.Attributes["idempotency_key"]
@@ -515,29 +517,21 @@ func TestAllocationResource_Schema_IdempotencyKey_Computed(t *testing.T) {
 	if sa.Sensitive {
 		t.Fatal("idempotency_key: Sensitive=true, want false (opaque UUID, not a credential)")
 	}
-	if !hasStringUseStateForUnknown(sa.PlanModifiers) {
-		t.Fatal("idempotency_key: missing stringplanmodifier.UseStateForUnknown plan modifier")
+	if !hasIdempotencyKeyModifier(sa.PlanModifiers) {
+		t.Fatal("idempotency_key: missing idempotencyKeyModifier plan modifier (replace-aware variant of UseStateForUnknown)")
 	}
 }
 
-// hasStringUseStateForUnknown matches by description-substring, the same
-// pattern as isRequiresReplace. The framework's UseStateForUnknown
-// returns an unexported type whose Description (v1.19,
-// stringplanmodifier/use_state_for_unknown.go) is "Once set, the value
-// of this attribute in state will not change." We pin on "will not
-// change" — stable across the modifier's intent and unlikely to false-
-// positive on a future modifier.
-func hasStringUseStateForUnknown(pms []planmodifier.String) bool {
+// hasIdempotencyKeyModifier asserts via concrete type — our own
+// modifier, so the type assertion is the strongest possible pin (no
+// risk of a description-substring false positive).
+func hasIdempotencyKeyModifier(pms []planmodifier.String) bool {
 	for _, p := range pms {
-		if isUseStateForUnknown(p) {
+		if _, ok := p.(idempotencyKeyModifier); ok {
 			return true
 		}
 	}
 	return false
-}
-
-func isUseStateForUnknown(p describer) bool {
-	return strings.Contains(p.Description(context.Background()), "will not change")
 }
 
 // TestAllocationResource_Create_FreshGeneratesNewKey — when plan
@@ -1079,6 +1073,177 @@ func TestProvider_Resources_HasAllocation(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("vnetiq_allocation not registered in provider.Resources()")
+	}
+}
+
+// --- idempotency_key plan modifier tests ---
+//
+// These exercise idempotencyKeyModifier directly (not via the full
+// resource lifecycle), confirming the replace-aware behaviour: prior
+// state's key is carried forward iff none of the RequiresReplace inputs
+// differ between state and plan, and the plan value is left Unknown
+// otherwise so Create generates a fresh UUID.
+//
+// The harness reuses buildAllocationObject to construct both State and
+// Plan, then calls PlanModifyString directly. resp is initialised with
+// PlanValue = Unknown — the framework always hands the modifier an
+// unknown PlanValue for a Computed-only attribute, and that's exactly
+// what stock UseStateForUnknown would (incorrectly) overwrite. Our
+// "stays Unknown" assertion therefore meaningfully distinguishes the
+// new modifier from the old buggy one.
+
+const modPriorKey = "11111111-2222-3333-4444-555555555555"
+
+// callIdempotencyKeyModifier wires up State + Plan from the given
+// fixtures and runs the modifier. State==nil signals "brand-new
+// resource" (req.State.Raw is null).
+func callIdempotencyKeyModifier(t *testing.T, stateFx, planFx *allocationFixtureValues) *planmodifier.StringResponse {
+	t.Helper()
+	r := NewAllocationResource()
+	schemaResp := &resource.SchemaResponse{}
+	r.Schema(context.Background(), resource.SchemaRequest{}, schemaResp)
+	if schemaResp.Diagnostics.HasError() {
+		t.Fatalf("Schema: %v", schemaResp.Diagnostics)
+	}
+	objType := schemaResp.Schema.Type().TerraformType(context.Background()).(tftypes.Object)
+
+	var stateRaw tftypes.Value
+	if stateFx == nil {
+		// Brand-new resource: state Raw is null at the object level.
+		stateRaw = tftypes.NewValue(objType, nil)
+	} else {
+		_, stateRaw = buildAllocationObject(t, *stateFx)
+	}
+	_, planRaw := buildAllocationObject(t, *planFx)
+
+	req := planmodifier.StringRequest{
+		State: tfsdk.State{Schema: schemaResp.Schema, Raw: stateRaw},
+		Plan:  tfsdk.Plan{Schema: schemaResp.Schema, Raw: planRaw},
+	}
+	// Framework always hands the modifier an Unknown PlanValue for a
+	// Computed-only attribute pre-modification. Initialising it this way
+	// makes "PlanValue stays unknown" a meaningful negative-case assertion.
+	resp := &planmodifier.StringResponse{PlanValue: types.StringUnknown()}
+	idempotencyKeyModifier{}.PlanModifyString(context.Background(), req, resp)
+	return resp
+}
+
+// statePlanReuseFixtures returns matched fixtures: state has a key
+// already; plan mirrors state on every RequiresReplace input (and
+// leaves IdempotencyKey unknown, as the framework would on plan).
+func statePlanReuseFixtures() (state, plan allocationFixtureValues) {
+	state = readFixture()
+	state.IdempotencyKey = resStr(modPriorKey)
+	plan = readFixture()
+	plan.IdempotencyKey = resNullStr() // framework pre-modify
+	return state, plan
+}
+
+// TestIdempotencyKeyModifier_NoState_ReturnsUnknown — brand-new
+// resource (state Raw null). PlanValue stays unknown so Create
+// generates a fresh UUID.
+func TestIdempotencyKeyModifier_NoState_ReturnsUnknown(t *testing.T) {
+	plan := defaultPlanValues()
+	resp := callIdempotencyKeyModifier(t, nil, &plan)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("modifier diags: %v", resp.Diagnostics)
+	}
+	if !resp.PlanValue.IsUnknown() {
+		t.Fatalf("PlanValue: %v, want Unknown (no prior state)", resp.PlanValue)
+	}
+}
+
+// TestIdempotencyKeyModifier_NoReplaceInputsChanged_CarriesKey — state
+// has a key, all five RequiresReplace inputs identical between state
+// and plan. PlanValue gets the prior key.
+func TestIdempotencyKeyModifier_NoReplaceInputsChanged_CarriesKey(t *testing.T) {
+	state, plan := statePlanReuseFixtures()
+	resp := callIdempotencyKeyModifier(t, &state, &plan)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("modifier diags: %v", resp.Diagnostics)
+	}
+	if resp.PlanValue.IsNull() || resp.PlanValue.IsUnknown() {
+		t.Fatalf("PlanValue: %v, want %q carried forward", resp.PlanValue, modPriorKey)
+	}
+	if got := resp.PlanValue.ValueString(); got != modPriorKey {
+		t.Fatalf("PlanValue: %q, want %q (prior key)", got, modPriorKey)
+	}
+}
+
+// TestIdempotencyKeyModifier_OrgIDChanged_ReturnsUnknown — plan's
+// organization_id differs from state. PlanValue stays unknown.
+func TestIdempotencyKeyModifier_OrgIDChanged_ReturnsUnknown(t *testing.T) {
+	state, plan := statePlanReuseFixtures()
+	plan.OrganizationID = resStr("99999999-1111-2222-3333-444455556666")
+	resp := callIdempotencyKeyModifier(t, &state, &plan)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("modifier diags: %v", resp.Diagnostics)
+	}
+	if !resp.PlanValue.IsUnknown() {
+		t.Fatalf("PlanValue: %v, want Unknown (org_id changed → destroy+create needs fresh key)", resp.PlanValue)
+	}
+}
+
+// TestIdempotencyKeyModifier_ReservationIDChanged_ReturnsUnknown
+func TestIdempotencyKeyModifier_ReservationIDChanged_ReturnsUnknown(t *testing.T) {
+	state, plan := statePlanReuseFixtures()
+	plan.ReservationID = resStr("99999999-bbbb-cccc-dddd-eeeeeeeeeeee")
+	resp := callIdempotencyKeyModifier(t, &state, &plan)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("modifier diags: %v", resp.Diagnostics)
+	}
+	if !resp.PlanValue.IsUnknown() {
+		t.Fatalf("PlanValue: %v, want Unknown (reservation_id changed)", resp.PlanValue)
+	}
+}
+
+// TestIdempotencyKeyModifier_PrefixLenChanged_ReturnsUnknown — the
+// canonical example from the PR-D Codex finding: a prefix_len edit
+// triggers destroy+create; the new Create must NOT replay the old key.
+func TestIdempotencyKeyModifier_PrefixLenChanged_ReturnsUnknown(t *testing.T) {
+	state, plan := statePlanReuseFixtures()
+	plan.PrefixLen = resInt(28) // state was 26
+	resp := callIdempotencyKeyModifier(t, &state, &plan)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("modifier diags: %v", resp.Diagnostics)
+	}
+	if !resp.PlanValue.IsUnknown() {
+		t.Fatalf("PlanValue: %v, want Unknown (prefix_len 26→28 needs fresh key)", resp.PlanValue)
+	}
+}
+
+// TestIdempotencyKeyModifier_LabelChanged_ReturnsUnknown
+func TestIdempotencyKeyModifier_LabelChanged_ReturnsUnknown(t *testing.T) {
+	state, plan := statePlanReuseFixtures()
+	state.Label = resStr("old-label")
+	plan.Label = resStr("new-label")
+	resp := callIdempotencyKeyModifier(t, &state, &plan)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("modifier diags: %v", resp.Diagnostics)
+	}
+	if !resp.PlanValue.IsUnknown() {
+		t.Fatalf("PlanValue: %v, want Unknown (label changed)", resp.PlanValue)
+	}
+}
+
+// TestIdempotencyKeyModifier_MetadataChanged_ReturnsUnknown — one
+// metadata value differs between state and plan.
+func TestIdempotencyKeyModifier_MetadataChanged_ReturnsUnknown(t *testing.T) {
+	state, plan := statePlanReuseFixtures()
+	state.Metadata = tftypes.NewValue(
+		tftypes.Map{ElementType: tftypes.String},
+		map[string]tftypes.Value{"env": resStr("prod")},
+	)
+	plan.Metadata = tftypes.NewValue(
+		tftypes.Map{ElementType: tftypes.String},
+		map[string]tftypes.Value{"env": resStr("staging")},
+	)
+	resp := callIdempotencyKeyModifier(t, &state, &plan)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("modifier diags: %v", resp.Diagnostics)
+	}
+	if !resp.PlanValue.IsUnknown() {
+		t.Fatalf("PlanValue: %v, want Unknown (metadata changed)", resp.PlanValue)
 	}
 }
 

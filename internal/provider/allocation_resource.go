@@ -200,16 +200,22 @@ func (r *allocationResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			// Create. Generated once and persisted in state so subsequent
 			// plans/applies/refreshes preserve it without needing the
 			// framework's private-state mechanism (whose CreateRequest
-			// has no Private field in v1.19). UseStateForUnknown lets the
-			// framework carry the value through unchanged. Not settable
-			// from HCL (Required=false, Optional=false).
+			// has no Private field in v1.19). idempotencyKeyModifier is a
+			// replace-aware variant of UseStateForUnknown: it carries the
+			// prior state's key forward when no RequiresReplace input
+			// changed (refresh / no-op apply / retry), but leaves the
+			// plan value Unknown when ANY RequiresReplace input changed
+			// — so the destroy+create path PR-E adds gets a fresh UUID
+			// instead of replaying the old (now-released) key and hitting
+			// 409 idempotency_key_released. Not settable from HCL
+			// (Required=false, Optional=false).
 			"idempotency_key": schema.StringAttribute{
 				Description:         "Internal: the Idempotency-Key the provider sends to the VNet IQ API on Create. Generated once and persisted in state so the key survives plan/apply/refresh. Not settable in HCL.",
 				MarkdownDescription: "Internal: the Idempotency-Key the provider sends to the VNet IQ API on Create. Generated once and persisted in state so the key survives `plan`/`apply`/`refresh`. Not settable in HCL.",
 				Computed:            true,
 				Sensitive:           false, // opaque UUID, not a credential
 				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.UseStateForUnknown(),
+					idempotencyKeyModifier{},
 				},
 			},
 		},
@@ -537,3 +543,80 @@ func diagnoseAllocateError(diags *diag.Diagnostics, err error) {
 // chopping context. Useful when wrapped errors get long; here it just
 // trims surrounding whitespace.
 func trimDiagnostic(s string) string { return strings.TrimSpace(s) }
+
+// idempotencyKeyModifier is a replace-aware variant of
+// stringplanmodifier.UseStateForUnknown for the hidden idempotency_key
+// attribute.
+//
+// The framework's stock UseStateForUnknown copies prior state's value
+// into the plan whenever the planned computed value is unknown. That's
+// wrong for idempotency_key once Delete lands (PR-E): if any
+// RequiresReplace input changes, Terraform converts the change into
+// destroy+create. UseStateForUnknown would then carry the OLD key
+// (bound to the just-released allocation) into the new Create call —
+// and the /v1 API rejects that with 409 idempotency_key_released
+// because the released-key sentinel is set on the prior allocation.
+//
+// This modifier compares each of the five RequiresReplace inputs
+// (organization_id, reservation_id, prefix_len, label, metadata)
+// between state and plan. If they all match, it's a non-replace path
+// (refresh, no-op apply, retry) and the prior key is carried forward.
+// If ANY of them differs, this is a destroy+create — leave the plan
+// value Unknown so Create generates a fresh UUID.
+//
+// Brand-new resources (req.State.Raw.IsNull()) also fall through
+// without setting PlanValue, so Create gets Unknown and generates fresh.
+//
+// The five-input list MUST stay in sync with the schema's RequiresReplace
+// attributes. TestAllocationResource_Schema_RequiresReplaceCountSane pins
+// the modifier count on each one; any future RequiresReplace addition
+// trips that test and forces an update here.
+type idempotencyKeyModifier struct{}
+
+func (m idempotencyKeyModifier) Description(_ context.Context) string {
+	return "Carries prior state's idempotency_key forward only when no RequiresReplace input (organization_id, reservation_id, prefix_len, label, metadata) changed; otherwise leaves the plan value unknown so Create generates a fresh UUID."
+}
+
+func (m idempotencyKeyModifier) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (m idempotencyKeyModifier) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
+	// Brand-new resource — no prior state to carry forward. Leave the
+	// plan value as the framework set it (typically Unknown) so Create
+	// generates a fresh UUID.
+	if req.State.Raw.IsNull() {
+		return
+	}
+
+	// Decode both state and plan via the typed model. Per-attribute
+	// path lookups (tfsdk.State.GetAttribute) would also work but
+	// require a separate call per field; the typed Get is one call
+	// and the model is already used elsewhere.
+	var s, p allocationResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &s)...)
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &p)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	// types.{String,Int64,Map}.Equal all compare element-wise and
+	// handle null/unknown symmetrically. If ANY RequiresReplace input
+	// differs between state and plan, this is destroy+create — leave
+	// PlanValue as-is (the framework hands it in Unknown) so Create
+	// generates a fresh key.
+	if !s.OrganizationID.Equal(p.OrganizationID) ||
+		!s.ReservationID.Equal(p.ReservationID) ||
+		!s.PrefixLen.Equal(p.PrefixLen) ||
+		!s.Label.Equal(p.Label) ||
+		!s.Metadata.Equal(p.Metadata) {
+		return
+	}
+
+	// Non-replace path: all RequiresReplace inputs match. Carry the
+	// prior key forward so refresh / no-op apply / retry keep using
+	// the same value.
+	if !s.IdempotencyKey.IsNull() && !s.IdempotencyKey.IsUnknown() && s.IdempotencyKey.ValueString() != "" {
+		resp.PlanValue = s.IdempotencyKey
+	}
+}

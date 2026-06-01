@@ -10,10 +10,12 @@
 //
 //	The /v1 API requires a per-attempt Idempotency-Key header. The
 //	provider stores it as a hidden Computed string attribute
-//	(`idempotency_key`) with UseStateForUnknown, so the framework carries
-//	the value through plan → apply → refresh on every standard pathway
-//	without needing the private-state mechanism (whose CreateRequest in
-//	v1.19 has no Private field; see resource/create.go).
+//	(`idempotency_key`) gated by the replace-aware idempotencyKeyModifier,
+//	so the framework carries the value through plan → apply → refresh on
+//	non-replace pathways and forces a fresh UUID when any RequiresReplace
+//	input changes. State-based persistence avoids the private-state
+//	mechanism (whose CreateRequest in v1.19 has no Private field; see
+//	resource/create.go).
 //
 //	On Create, if prior state already carries a key (e.g. a failed apply
 //	being re-run on a resource whose state was already committed for the
@@ -95,8 +97,9 @@ type allocationResourceModel struct {
 	ReleasedAt   types.String `tfsdk:"released_at"`
 
 	// Hidden Computed — internal Idempotency-Key. Never set in HCL;
-	// persisted across plan/apply/refresh via UseStateForUnknown so the
-	// key written by Create survives subsequent operations.
+	// persisted across plan/apply/refresh via idempotencyKeyModifier so
+	// the key written by Create survives subsequent non-replace operations
+	// and gets regenerated when any RequiresReplace input changes.
 	IdempotencyKey types.String `tfsdk:"idempotency_key"`
 }
 
@@ -246,10 +249,10 @@ func (r *allocationResource) Configure(_ context.Context, req resource.Configure
 //
 //  1. Get the plan.
 //  2. Resolve the Idempotency-Key: if plan.IdempotencyKey is non-null and
-//     known (i.e. a prior state carried it in via UseStateForUnknown),
-//     reuse it; otherwise generate a fresh UUIDv4. Either way, persist
-//     the chosen key into the resulting state so subsequent operations
-//     see it.
+//     known (i.e. a prior state carried it in via idempotencyKeyModifier
+//     because no RequiresReplace input changed), reuse it; otherwise
+//     generate a fresh UUIDv4. Either way, persist the chosen key into
+//     the resulting state so subsequent operations see it.
 //  3. Call client.Allocate with the resolved key.
 //  4. On typed-sentinel error → diagnose; return.
 //  5. On success → populate computed fields, set state (now including
@@ -269,9 +272,10 @@ func (r *allocationResource) Create(ctx context.Context, req resource.CreateRequ
 		return
 	}
 
-	// Resolve the Idempotency-Key. UseStateForUnknown carries the value
-	// from prior state into the plan when one exists; only generate fresh
-	// when nothing is present.
+	// Resolve the Idempotency-Key. idempotencyKeyModifier carries the
+	// value from prior state into the plan on non-replace paths; only
+	// generate fresh when nothing is present (brand-new resource OR a
+	// RequiresReplace input change that the modifier intentionally cleared).
 	var key string
 	if !plan.IdempotencyKey.IsNull() && !plan.IdempotencyKey.IsUnknown() && plan.IdempotencyKey.ValueString() != "" {
 		key = plan.IdempotencyKey.ValueString()

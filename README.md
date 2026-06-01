@@ -27,7 +27,12 @@ resource "vnetiq_allocation" "app_subnet" {
 Until the provider is published to the [Terraform Registry](https://registry.terraform.io/) (planned post-incorporation), install from GitHub Releases:
 
 1. Download the archive for your OS/arch from the [Releases page](https://github.com/sivakumar-stark/terraform-provider-vnetiq/releases).
-2. Extract the binary to your Terraform [plugin directory](https://developer.hashicorp.com/terraform/cli/config/config-file#implied-local-mirror-directories), e.g. `~/.terraform.d/plugins/registry.terraform.io/sivakumar-stark/vnetiq/0.1.0/<os>_<arch>/`. The hostname is `registry.terraform.io` because Terraform treats unqualified provider sources like `sivakumar-stark/vnetiq` as Registry-hosted; the local mirror layout uses that hostname even when the binary is hand-installed from GitHub Releases.
+2. Extract the binary to your Terraform [implied local mirror directory](https://developer.hashicorp.com/terraform/cli/config/config-file#implied-local-mirror-directories). The exact path is OS-specific:
+
+   - **macOS / Linux:** `~/.terraform.d/plugins/registry.terraform.io/sivakumar-stark/vnetiq/0.1.0/<os>_<arch>/`
+   - **Windows (PowerShell):** `$env:APPDATA\terraform.d\plugins\registry.terraform.io\sivakumar-stark\vnetiq\0.1.0\windows_amd64\`
+
+   Terraform does NOT scan `~/.terraform.d/plugins/...` on Windows — it uses `%APPDATA%\terraform.d\plugins\...` instead. The provider **source address** in your HCL stays the same on all platforms (`source = "sivakumar-stark/vnetiq"`, which Terraform resolves to `registry.terraform.io/sivakumar-stark/vnetiq`); only the on-disk mirror path differs.
 3. Verify the SHA256SUMS file's GPG signature against the project's public key (see `docs/release-key.gpg` once published).
 
 ## Cutting a release (maintainer-only)

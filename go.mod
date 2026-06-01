@@ -1,4 +1,4 @@
-module github.com/sivakumar-stark/terraform-provider-vnetiq
+module github.com/vnetiq/terraform-provider-vnetiq
 
 go 1.25.8
 

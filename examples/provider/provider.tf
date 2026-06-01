@@ -1,7 +1,7 @@
 terraform {
   required_providers {
     vnetiq = {
-      source = "sivakumar-stark/vnetiq"
+      source = "vnetiq/vnetiq"
     }
   }
 }

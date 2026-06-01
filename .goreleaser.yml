@@ -20,7 +20,7 @@ builds:
       # internal/provider/client.providerVersion. main.version and main.commit
       # were no-ops (no matching vars in main.go); kept only the symbol that
       # actually exists. -s -w strips DWARF + symbol tables for a smaller binary.
-      - '-s -w -X github.com/sivakumar-stark/terraform-provider-vnetiq/internal/provider/client.providerVersion={{.Version}}'
+      - '-s -w -X github.com/vnetiq/terraform-provider-vnetiq/internal/provider/client.providerVersion={{.Version}}'
     goos:
       - freebsd  # registry expects freebsd builds; harmless to ship even without sandbox
       - windows

@@ -231,4 +231,8 @@ func (p *vnetiqProvider) Resources(_ context.Context) []func() resource.Resource
 		NewAllocationResource,
 	}
 }
-func (p *vnetiqProvider) DataSources(_ context.Context) []func() datasource.DataSource { return nil }
+func (p *vnetiqProvider) DataSources(_ context.Context) []func() datasource.DataSource {
+	return []func() datasource.DataSource{
+		NewReservationDataSource,
+	}
+}

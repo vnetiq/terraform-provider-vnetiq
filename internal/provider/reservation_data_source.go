@@ -189,13 +189,20 @@ func (d *reservationDataSource) Configure(_ context.Context, req datasource.Conf
 // Read performs the lookup and populates state.
 //
 //  1. Decode Config into the typed model.
-//  2. Branch on id vs name (ConfigValidator already guaranteed exactly
+//  2. Defer if any lookup input is Unknown (a Computed dependency that
+//     resolves at apply time). Returning without state population lets
+//     Terraform re-call Read during apply when values resolve. This
+//     covers the common case `id = some_resource.x.computed_id`, which
+//     passes ExactlyOneOf at validate-time (the attribute IS configured)
+//     but would otherwise fall through to the defensive "neither set"
+//     branch and surface a confusing "provider bug" error.
+//  3. Branch on id vs name (ConfigValidator already guaranteed exactly
 //     one is set; we still defensively check).
-//  3. id path: GetReservation. status filter is ignored — surface the
+//  4. id path: GetReservation. status filter is ignored — surface the
 //     server-returned status verbatim.
-//  4. name path: ListReservations + filter by name + effectiveStatus.
-//     effectiveStatus defaults to "active" when status is null/unknown.
-//  5. populate state and Set().
+//  5. name path: ListReservations + filter by name + effectiveStatus.
+//     effectiveStatus defaults to "active" when status is null.
+//  6. populate state and Set().
 func (d *reservationDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
 	if d.client == nil {
 		resp.Diagnostics.AddError(
@@ -211,12 +218,22 @@ func (d *reservationDataSource) Read(ctx context.Context, req datasource.ReadReq
 		return
 	}
 
+	// Defer on any Unknown lookup input. organization_id is Required; the
+	// framework allows Required attributes to be Unknown when they come
+	// from a Computed dependency, so we still have to handle it. status
+	// is included because defaulting Unknown → "active" at plan can pick
+	// a different reservation than the resolved value at apply, breaking
+	// terraform plan/apply parity.
+	if cfg.OrganizationID.IsUnknown() || cfg.ID.IsUnknown() || cfg.Name.IsUnknown() || cfg.Status.IsUnknown() {
+		return
+	}
+
 	orgID := cfg.OrganizationID.ValueString()
 
 	var picked *client.Reservation
 
 	switch {
-	case !cfg.ID.IsNull() && !cfg.ID.IsUnknown():
+	case !cfg.ID.IsNull():
 		// id lookup: GetReservation. status filter is INTENTIONALLY
 		// ignored — the id pins the exact reservation regardless of its
 		// current status. This is the founder-locked rule (tasks/todo.md
@@ -228,10 +245,10 @@ func (d *reservationDataSource) Read(ctx context.Context, req datasource.ReadReq
 		}
 		picked = res
 
-	case !cfg.Name.IsNull() && !cfg.Name.IsUnknown():
+	case !cfg.Name.IsNull():
 		// name lookup: ListReservations + client-side filter.
 		effectiveStatus := "active"
-		if !cfg.Status.IsNull() && !cfg.Status.IsUnknown() && cfg.Status.ValueString() != "" {
+		if !cfg.Status.IsNull() && cfg.Status.ValueString() != "" {
 			effectiveStatus = cfg.Status.ValueString()
 		}
 		list, err := d.client.ListReservations(ctx, orgID)

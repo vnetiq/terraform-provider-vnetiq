@@ -598,6 +598,58 @@ func TestDataSource_ConfigValidator_StatusAccepts(t *testing.T) {
 	}
 }
 
+// --- Defer-on-unknown ---
+
+// TestDataSource_Read_DefersOnUnknownInput — Read must not error or hit
+// the API when a lookup input is Unknown (the common case of an HCL
+// reference to a Computed attribute that resolves at apply time).
+// ExactlyOneOf treats the attribute as configured even when Unknown, so
+// the defensive "neither set" branch would otherwise fire. Cover all four
+// inputs: organization_id, id, name, status.
+func TestDataSource_Read_DefersOnUnknownInput(t *testing.T) {
+	unknownStr := tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+	cases := []struct {
+		name string
+		mut  func(*dsFixtureValues)
+	}{
+		{"organization_id unknown", func(f *dsFixtureValues) {
+			f.OrganizationID = unknownStr
+			f.ID = dsStr(dsTestResID)
+		}},
+		{"id unknown", func(f *dsFixtureValues) {
+			f.ID = unknownStr
+		}},
+		{"name unknown", func(f *dsFixtureValues) {
+			f.Name = unknownStr
+		}},
+		{"name set, status unknown", func(f *dsFixtureValues) {
+			f.Name = dsStr(dsTestResName)
+			f.Status = unknownStr
+		}},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			var hit bool
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				hit = true
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer srv.Close()
+
+			fx := dsDefaultConfig()
+			tc.mut(&fx)
+			resp := callDataSourceRead(t, srv, fx)
+			if resp.Diagnostics.HasError() {
+				t.Fatalf("expected no diagnostics; got %v", resp.Diagnostics.Errors())
+			}
+			if hit {
+				t.Fatal("API was called; Read should have deferred without hitting the server")
+			}
+		})
+	}
+}
+
 // --- Auth failure (pathless) ---
 
 func TestDataSource_AuthFailure_Pathless(t *testing.T) {

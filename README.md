@@ -3,7 +3,11 @@
 Terraform provider for the VNet IQ public allocation API. Atomically allocates
 non-overlapping child CIDRs from a parent reservation at `terraform apply`.
 
-> Status: v0.x development. Registry source address (post-publish): `vnetiq/vnetiq`. Initial publication to the [Terraform Registry](https://registry.terraform.io/) follows the v0.1.0 recut after this namespace migration lands; until then, install from GitHub Releases (see [Manual install](#manual-install-from-github-releases) below).
+> **Status:** v0.1.0 published to the [Terraform Registry](https://registry.terraform.io/providers/vnetiq/vnetiq) (`source = "vnetiq/vnetiq"`). v0.2 adds the `vnetiq_reservation` data source so HCL authors look up reservations by name instead of pasting UUIDs.
+
+## What's new in v0.2
+
+- **`data "vnetiq_reservation"`** — look up an existing reservation by `id` or by `name`. Name lookup defaults to `status = "active"` so day-one HCL doesn't bind to closed reservations. See [Data sources](#data-sources) below.
 
 ## Usage
 
@@ -12,7 +16,7 @@ terraform {
   required_providers {
     vnetiq = {
       source  = "vnetiq/vnetiq"
-      version = "0.1.0"
+      version = "0.2.0"
     }
   }
 }
@@ -32,15 +36,64 @@ resource "vnetiq_allocation" "app_subnet" {
 
 `terraform init` will pull the provider from the Registry automatically.
 
+## Data sources
+
+### Look up a reservation by name (default — only active)
+
+The name lookup defaults to `status = "active"` so an HCL author who doesn't
+specify a status can't accidentally bind to a closed reservation. The lookup is
+case-sensitive and the matched name must be unique within the active set.
+
+```hcl
+data "vnetiq_reservation" "prod" {
+  organization_id = var.vnetiq_organization_id
+  name            = "prod-us-east-1"
+}
+
+resource "vnetiq_allocation" "app_subnet" {
+  organization_id = var.vnetiq_organization_id
+  reservation_id  = data.vnetiq_reservation.prod.id
+  prefix_len      = 26
+}
+```
+
+### Look up a reservation by id
+
+When you already have the UUID (e.g. from the VNet IQ UI), id lookup is the
+most precise option. The `status` filter is **ignored** on this path — the
+response reflects the server-side status as-is.
+
+```hcl
+data "vnetiq_reservation" "by_id" {
+  organization_id = var.vnetiq_organization_id
+  id              = "8f2a3b1c-aaaa-bbbb-cccc-deadbeefcafe"
+}
+```
+
+### Opt in to a closed reservation by name
+
+```hcl
+data "vnetiq_reservation" "archived" {
+  organization_id = var.vnetiq_organization_id
+  name            = "legacy-shared-services"
+  status          = "closed"
+}
+```
+
+Closed reservations cannot accept new allocations. Reading one is useful for
+audit / inventory configs that need the historical CIDR.
+
+See the full reference at [`docs/data-sources/reservation.md`](./docs/data-sources/reservation.md).
+
 ## Manual install from GitHub Releases
 
 For air-gapped environments or when verifying signatures by hand, install from GitHub Releases instead of the Registry:
 
 1. Download the archive for your OS/arch from the [Releases page](https://github.com/vnetiq/terraform-provider-vnetiq/releases).
-2. Extract the binary to your Terraform [implied local mirror directory](https://developer.hashicorp.com/terraform/cli/config/config-file#implied-local-mirror-directories). The exact path is OS-specific:
+2. Extract the binary to your Terraform [implied local mirror directory](https://developer.hashicorp.com/terraform/cli/config/config-file#implied-local-mirror-directories). The exact path is OS-specific (`<VERSION>` is the tag without the leading `v`, e.g. `0.2.0`):
 
-   - **macOS / Linux:** `~/.terraform.d/plugins/registry.terraform.io/vnetiq/vnetiq/0.1.0/<os>_<arch>/`
-   - **Windows (PowerShell):** `$env:APPDATA\terraform.d\plugins\registry.terraform.io\vnetiq\vnetiq\0.1.0\windows_amd64\`
+   - **macOS / Linux:** `~/.terraform.d/plugins/registry.terraform.io/vnetiq/vnetiq/<VERSION>/<os>_<arch>/`
+   - **Windows (PowerShell):** `$env:APPDATA\terraform.d\plugins\registry.terraform.io\vnetiq\vnetiq\<VERSION>\windows_amd64\`
 
    Terraform does NOT scan `~/.terraform.d/plugins/...` on Windows — it uses `%APPDATA%\terraform.d\plugins\...` instead. The provider **source address** in your HCL stays the same on all platforms (`source = "vnetiq/vnetiq"`, which Terraform resolves to `registry.terraform.io/vnetiq/vnetiq`); only the on-disk mirror path differs.
 
@@ -64,8 +117,8 @@ Before the first release:
 To cut a release:
 
 ```
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
 The `release` GitHub Actions workflow runs unit tests as a gate, then invokes GoReleaser to cross-build, archive, sign the checksum file, and publish a **draft** GitHub Release. Edit the release notes on GitHub and publish when ready.

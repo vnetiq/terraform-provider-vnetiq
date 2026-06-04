@@ -39,17 +39,33 @@ prompts for input or errors, set `AWS_PROFILE` or `AWS_ACCESS_KEY_ID`
 
 ### 3. Confirm your VNet IQ token is loaded and has the right scopes
 
+Presence check first — **do not echo any part of the token itself**
+(pasted tokens become public git history):
+
 ```sh
-echo "$VNETIQ_API_TOKEN" | head -c 18
+test -n "$VNETIQ_API_TOKEN" && echo "VNETIQ_API_TOKEN is set"
+```
+
+Then exercise the same `GET /reservations` call the preflight relies
+on, which doubles as a scope test:
+
+```sh
 curl -fsSL -H "Authorization: Bearer $VNETIQ_API_TOKEN" \
   "https://api.vnetiq.com/v1/orgs/$VNETIQ_ORG_ID/reservations" \
   | head -c 300
 ```
 
-The token must carry at minimum **`allocations:create`** for this
-example. If your eventual workflow includes `terraform destroy`, also
-grant **`allocations:release`** so the destroy can release the
-allocation back to the reservation.
+Scopes the token must carry, by what you intend to run:
+
+| Workflow step                                       | Required scopes                        |
+| --------------------------------------------------- | -------------------------------------- |
+| The `GET /reservations` preflight above             | `reservations:read`                    |
+| `terraform apply` (Create) + `terraform refresh`    | `allocations:create`, `allocations:read` |
+| `terraform destroy` (Release)                       | `allocations:release`                  |
+
+For an end-to-end run of this example — preflight, apply, refresh,
+destroy — mint a token with **all four**: `reservations:read`,
+`allocations:create`, `allocations:read`, `allocations:release`.
 
 ## Apply
 

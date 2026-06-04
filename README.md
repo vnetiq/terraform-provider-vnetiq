@@ -85,6 +85,15 @@ audit / inventory configs that need the historical CIDR.
 
 See the full reference at [`docs/data-sources/reservation.md`](./docs/data-sources/reservation.md).
 
+## Using with AWS
+
+End-to-end example: [`examples/aws-quickstart/`](./examples/aws-quickstart/).
+Allocates a non-overlapping CIDR via `vnetiq_allocation` and feeds it
+straight into an `aws_vpc`. The example's [README](./examples/aws-quickstart/README.md)
+covers the **AWS VPC quota** pre-flight check (default soft limit is 5
+VPCs per region — easiest pilot pitfall) and the orphan-allocation
+recovery path if the AWS create fails mid-apply.
+
 ## Manual install from GitHub Releases
 
 For air-gapped environments or when verifying signatures by hand, install from GitHub Releases instead of the Registry:
